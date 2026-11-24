@@ -739,6 +739,49 @@ test_buffer_and_fragment_drops(struct rte_mempool *pool,
     rte_pktmbuf_free(packet);
 }
 
+static void
+test_end_marker_is_consumed(struct rte_mempool *pool,
+                            struct n3iwf_up_session_table *sessions,
+                            struct n3iwf_up_stats_wire *stats,
+                            const uint8_t inner[sizeof(struct rte_ipv4_hdr)])
+{
+    struct rte_mbuf *packet = build_downlink(
+        pool, TEST_DL_TEID, false, false, inner, sizeof(struct rte_ipv4_hdr));
+    struct onvm_pkt_meta meta = {0};
+    struct n3iwf_up_stats_wire before = *stats;
+    const size_t gtp_offset = sizeof(struct rte_ether_hdr) +
+                              sizeof(struct rte_ipv4_hdr) +
+                              sizeof(struct rte_udp_hdr);
+    uint8_t *data = rte_pktmbuf_mtod(packet, uint8_t *);
+    struct rte_ipv4_hdr *outer =
+        (struct rte_ipv4_hdr *)(data + sizeof(struct rte_ether_hdr));
+    struct rte_udp_hdr *udp = (struct rte_udp_hdr *)(outer + 1);
+    uint64_t markers = g_n3iwf_up_end_markers;
+
+    /* Rewrite as a bare GTPv1-U End Marker (no extension, no payload). */
+    data[gtp_offset + 0] = 0x30;
+    data[gtp_offset + 1] = N3IWF_UP_GTPU_END_MARKER;
+    data[gtp_offset + 2] = 0;
+    data[gtp_offset + 3] = 0;
+    assert(rte_pktmbuf_trim(packet, (uint16_t)(rte_pktmbuf_pkt_len(packet) -
+                                               gtp_offset - 8U)) == 0);
+    outer->total_length = rte_cpu_to_be_16(20 + 8 + 8);
+    outer->hdr_checksum = 0;
+    outer->hdr_checksum = rte_ipv4_cksum(outer);
+    udp->dgram_len = rte_cpu_to_be_16(16);
+
+    meta.action = ONVM_NF_ACTION_OUT;
+    assert(n3iwf_up_handle_clear_downlink(packet, &meta, sessions, stats,
+                                          TEST_ACCESS_PORT,
+                                          test_access_mac) == -ECANCELED);
+    assert(meta.action == ONVM_NF_ACTION_DROP);
+    assert(g_n3iwf_up_end_markers == markers + 1);
+    assert(stats->downlink_packets == before.downlink_packets);
+    assert(stats->malformed_packets == before.malformed_packets);
+    assert(stats->unknown_teid == before.unknown_teid);
+    rte_pktmbuf_free(packet);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -787,6 +830,7 @@ main(int argc, char **argv)
         pool, &sessions, ambiguous_session, &stats, inner);
     test_mtu_boundaries(pool, &sessions, &stats);
     test_buffer_and_fragment_drops(pool, &sessions, &stats, inner);
+    test_end_marker_is_consumed(pool, &sessions, &stats, inner);
     assert(stats.malformed_packets == 2);
     assert(stats.oversize_drops == 2);
     assert(stats.buffer_drops == 2);
