@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -18,6 +19,16 @@
 #include <rte_ip.h>
 #include <rte_mbuf.h>
 #include <rte_udp.h>
+
+uint64_t g_n3iwf_up_end_markers;
+
+bool
+n3iwf_up_is_end_marker(const uint8_t *gtp, size_t length)
+{
+    /* GTPv1 (version bits 001), PT=1, message type 254. */
+    return gtp != NULL && length >= 8U && (gtp[0] & 0xf0U) == 0x30U &&
+           gtp[1] == N3IWF_UP_GTPU_END_MARKER;
+}
 
 static int
 outer_view(const uint8_t *data, size_t length, size_t *ip_length,
@@ -203,6 +214,20 @@ n3iwf_up_handle_clear_downlink_selected(
         rte_be_to_cpu_16(udp->dst_port) != N3IWF_UP_GTPU_PORT) {
         ++stats->malformed_packets;
         return -EPROTO;
+    }
+    if (n3iwf_up_is_end_marker(data + gtp_offset, length - gtp_offset)) {
+        /* GTP-U End Marker (TS 29.281 7.3.2) on a released/moved N3 path:
+         * never ESP-encapsulate it towards the UE. Consumed here. */
+        uint32_t teid = ((uint32_t)data[gtp_offset + 4] << 24) |
+                        ((uint32_t)data[gtp_offset + 5] << 16) |
+                        ((uint32_t)data[gtp_offset + 6] << 8) |
+                        (uint32_t)data[gtp_offset + 7];
+        ++g_n3iwf_up_end_markers;
+        printf("N3IWF-UP INFO end marker for TEID 0x%08x (%u) total=%llu\n",
+               teid, teid, (unsigned long long)g_n3iwf_up_end_markers);
+        fflush(stdout);
+        meta->action = ONVM_NF_ACTION_DROP;
+        return -ECANCELED;
     }
     if (n3iwf_up_gtpu_parse(data + gtp_offset, length - gtp_offset, &gtp) != 0 ||
         gtp.direction != N3IWF_UP_DOWNLINK) {
