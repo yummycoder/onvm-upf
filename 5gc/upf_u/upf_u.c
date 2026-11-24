@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <stdbool.h>
 
 #include <rte_common.h>
@@ -70,6 +71,36 @@
 
 uint64_t seid = 0;
 uint16_t pdrId = 0;
+
+/* Silent DL drop reasons (diagnostics, printed by upf_u_dl_diag_poll). */
+enum {
+    DL_DROP_FAR_DROP = 0,
+    DL_DROP_NO_SESS_RING,
+    DL_DROP_NO_OHC,
+    DL_DROP_N3IWF_ETH,
+    DL_DROP_ARP_MISS,
+    DL_DROP_BUFF_FULL,
+    DL_DROP_NO_UE,
+    DL_DROP_MAX
+};
+static const char *const g_dl_drop_name[DL_DROP_MAX] = {
+    "far_drop", "no_sess_ring", "no_outer_hdr", "n3iwf_eth", "arp_miss",
+    "buff_full", "no_ue"
+};
+static uint64_t g_dl_drop[DL_DROP_MAX];
+static uint64_t g_dl_drop_printed[DL_DROP_MAX];
+static uint64_t g_dl_drop_first_tsc;       /* first drop since last print */
+static struct timespec g_dl_drop_first_rt;
+static uint64_t g_tx_drop_printed;
+
+static inline void
+dl_drop_count(int reason) {
+    if (g_dl_drop_first_tsc == 0) {
+        g_dl_drop_first_tsc = rte_get_tsc_cycles();
+        clock_gettime(CLOCK_REALTIME, &g_dl_drop_first_rt);
+    }
+    g_dl_drop[reason]++;
+}
 
 /* --- NR-DC downlink per-flow ECMP config (parsed in upf_u_config.c) --- */
 int      DcEnabled = 0;         /* 1 = DC path selection active */
@@ -120,6 +151,16 @@ UpfClsMaybeFlipAndAck(void) {
     }
 
     // Commit locally & ACK the exact stable version observed
+    {
+        struct timespec rt;
+        struct tm tm;
+        char ts[32];
+        clock_gettime(CLOCK_REALTIME, &rt);
+        gmtime_r(&rt.tv_sec, &tm);
+        strftime(ts, sizeof(ts), "%H:%M:%S", &tm);
+        printf("UPF-U INFO cls flip: ver=%u at %s.%06ldZ\n", v2, ts, rt.tv_nsec / 1000);
+        fflush(stdout);
+    }
     g_cls_local.ptr  = new_ptr;
     g_cls_local.ver  = v2;
     g_cls_local.flip_pending = 0;
@@ -766,16 +807,19 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
 
         /* DROP → just let the framework free the pkt */
         if (far_action == UPDK_FAR_APPLY_ACTION_DROP) {
+            dl_drop_count(DL_DROP_FAR_DROP);
             meta->action = ONVM_NF_ACTION_DROP;
             goto dl_nocp;
         }
          /* Validate session ring */
         if (sess_idx < 0 || sess_idx >= SESS_BUF_MAX_USERS) {
+            dl_drop_count(DL_DROP_NO_SESS_RING);
             meta->action = ONVM_NF_ACTION_DROP;
             goto dl_nocp;
         }
         UpfSessBuf *sb = &g_sess_buf[sess_idx];
         if (!sb->ring_created || !sb->ring) {
+            dl_drop_count(DL_DROP_NO_SESS_RING);
             meta->action = ONVM_NF_ACTION_DROP;
             goto dl_nocp;
         }
@@ -786,6 +830,7 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
             far->forwardingParameters.outerHeaderCreation.description !=
                 UPDK_OUTER_HEADER_CREATION_DESCRIPTION_GTPU_UDP_IPV4) {
             UTLT_Error("DL FAR has no supported GTP-U/UDP/IPv4 outer header");
+            dl_drop_count(DL_DROP_NO_OHC);
             meta->action = ONVM_NF_ACTION_DROP;
             return 0;
         }
@@ -804,12 +849,14 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
             /* Internal N3 keeps Ethernet framing for the receiving parser,
              * but must not perform physical neighbor resolution. */
             if (upf_u_n3iwf_prepend_internal_ethernet(pkt) < 0) {
+                dl_drop_count(DL_DROP_N3IWF_ETH);
                 meta->action = ONVM_NF_ACTION_DROP;
                 return 0;
             }
         } else {
             if (attach_l2_or_arp(pkt, g_n3_port, g_n3_ip_be, gnb_n3_ip_be,
                                  nf_local_ctx->nf) < 0) {
+                dl_drop_count(DL_DROP_ARP_MISS);
                 meta->action = ONVM_NF_ACTION_DROP;
                 return 0;
             }
@@ -827,6 +874,7 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
             rte_mbuf_refcnt_update(pkt, 1);
             if (rte_ring_sp_enqueue(sb->ring, pkt) != 0) {
                 rte_mbuf_refcnt_update(pkt, -1);
+                dl_drop_count(DL_DROP_BUFF_FULL);
                 meta->action = ONVM_NF_ACTION_DROP;
                 goto dl_nocp;
             }
@@ -842,6 +890,7 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
         if (far_action == UPDK_FAR_APPLY_ACTION_FORW) {
             if (ue_idx < 0) {
                 UTLT_Error("No UE IP found in the table");
+                dl_drop_count(DL_DROP_NO_UE);
                 meta->action = ONVM_NF_ACTION_DROP;
                 goto dl_nocp;
             }
@@ -1073,6 +1122,56 @@ msg_handler(void *msg_data, struct onvm_nf_local_ctx *nf_local_ctx) {
 
 static uint64_t last_p = 0;
 
+/* Print DL drop counters (and shaper / TX ring drops) when they moved,
+ * with the wall-clock time of the first drop, so a blackhole can be
+ * matched against UE captures. Called once per second. */
+static void
+upf_u_dl_diag_poll(struct onvm_nf *nf) {
+    char buf[512];
+    size_t off = 0;
+    bool moved = false;
+    uint64_t shaper = upf_u_shaper_drop_total();
+    static uint64_t shaper_printed;
+    uint64_t tx_drop = nf->stats.tx_drop;
+
+    for (int i = 0; i < DL_DROP_MAX; i++) {
+        uint64_t d = g_dl_drop[i] - g_dl_drop_printed[i];
+        if (d) {
+            moved = true;
+            off += (size_t)snprintf(buf + off, sizeof(buf) - off, " %s=+%" PRIu64,
+                                    g_dl_drop_name[i], d);
+            g_dl_drop_printed[i] = g_dl_drop[i];
+        }
+    }
+    if (shaper != shaper_printed) {
+        moved = true;
+        off += (size_t)snprintf(buf + off, sizeof(buf) - off, " shaper=+%" PRIu64,
+                                shaper - shaper_printed);
+        shaper_printed = shaper;
+    }
+    if (tx_drop != g_tx_drop_printed) {
+        moved = true;
+        off += (size_t)snprintf(buf + off, sizeof(buf) - off, " nf_tx_ring=+%" PRIu64,
+                                tx_drop - g_tx_drop_printed);
+        g_tx_drop_printed = tx_drop;
+    }
+    if (!moved) {
+        return;
+    }
+    {
+        struct tm tm;
+        char ts[32] = "?";
+        if (g_dl_drop_first_tsc) {
+            gmtime_r(&g_dl_drop_first_rt.tv_sec, &tm);
+            strftime(ts, sizeof(ts), "%H:%M:%S", &tm);
+        }
+        printf("UPF-U DIAG drops in last interval (first DL drop at %s.%06ldZ):%s\n",
+               ts, g_dl_drop_first_tsc ? g_dl_drop_first_rt.tv_nsec / 1000 : 0L, buf);
+        fflush(stdout);
+    }
+    g_dl_drop_first_tsc = 0;
+}
+
 static int
 callback_handler(struct onvm_nf_local_ctx *nf_local_ctx) {
     struct onvm_nf *nf;
@@ -1096,6 +1195,7 @@ callback_handler(struct onvm_nf_local_ctx *nf_local_ctx) {
         UTLT_Debug("act out: %d", nf->stats.act_out);
         UTLT_Debug("buffered: %d", nf->stats.tx_buffer);
         upf_u_shaper_log_stats();
+        upf_u_dl_diag_poll(nf);
         UTLT_Debug("end markers sent: %" PRIu64, upf_u_em_sent_total());
     }
 

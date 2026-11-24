@@ -22,6 +22,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include <rte_cycles.h>
 #include <rte_mbuf.h>
@@ -287,6 +288,16 @@ upf_u_dl_path_sync(UpfDlPathSync *sync, struct onvm_nf *nf) {
         return;
     }
 
+    {
+        struct timespec rt;
+        struct tm tm;
+        char ts[32];
+        clock_gettime(CLOCK_REALTIME, &rt);
+        gmtime_r(&rt.tv_sec, &tm);
+        strftime(ts, sizeof(ts), "%H:%M:%S", &tm);
+        printf("UPF-U INFO dl-path sync applied at %s.%06ldZ: session=%d\n",
+               ts, rt.tv_nsec / 1000, session->index);
+    }
     for (uint8_t i = 0; i < session->dl_paths.count; i++) {
         const UpfDlPathEntry *e = &session->dl_paths.entries[i];
         printf("UPF-U INFO dl-path: session=%d slot=%u far_id=%u peer=%s teid=%u (count=%u)\n",

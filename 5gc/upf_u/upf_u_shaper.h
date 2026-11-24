@@ -84,6 +84,9 @@ upf_u_shaper_drain(struct onvm_nf *nf);
 void
 upf_u_shaper_log_stats(void);
 
+uint64_t
+upf_u_shaper_drop_total(void);
+
 uint32_t
 upf_u_shaper_count_path(int ue_idx, uint32_t outer_dst_be, uint32_t teid);
 

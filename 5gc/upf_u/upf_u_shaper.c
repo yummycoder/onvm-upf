@@ -703,6 +703,19 @@ drain_ue_shaper(int ue_idx, struct onvm_nf *nf, uint32_t budget) {
 /* Packets in the UE's shaper FIFOs that are already GTP-U encapsulated
  * for (outer_dst_be, teid). Entries hold L2-framed packets (14-byte
  * Ethernet, then the outer IPv4/UDP/GTP-U written by Encap). */
+uint64_t
+upf_u_shaper_drop_total(void) {
+    return __atomic_load_n(&g_shaper_drop_invalid, __ATOMIC_RELAXED) +
+           __atomic_load_n(&g_shaper_drop_red, __ATOMIC_RELAXED) +
+           __atomic_load_n(&g_shaper_drop_green_overflow, __ATOMIC_RELAXED) +
+           __atomic_load_n(&g_shaper_drop_yellow_overflow, __ATOMIC_RELAXED) +
+           __atomic_load_n(&g_shaper_drop_nqos_overflow, __ATOMIC_RELAXED) +
+           __atomic_load_n(&g_shaper_drop_flow_table_full, __ATOMIC_RELAXED) +
+           __atomic_load_n(&g_shaper_drop_flow_queue_full, __ATOMIC_RELAXED) +
+           __atomic_load_n(&g_shaper_drop_ue_queue_full, __ATOMIC_RELAXED) +
+           __atomic_load_n(&g_shaper_drop_mempool_empty, __ATOMIC_RELAXED);
+}
+
 uint32_t
 upf_u_shaper_count_path(int ue_idx, uint32_t outer_dst_be, uint32_t teid) {
     struct ue_shaper *ue;
