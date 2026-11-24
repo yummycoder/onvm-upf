@@ -5,6 +5,7 @@
 
 #include "upf_context.h"
 #include "utlt_debug.h"
+#include "list.h"
 
 static void fill_dl_far(UpfFAR *far, uint32_t far_id, const char *outer_ip, uint32_t teid) {
     memset(far, 0, sizeof(*far));
@@ -57,6 +58,223 @@ static void print_effective_far(const char *label, const UpfFAR *far, bool copie
                      ipbuf, sizeof(ipbuf)) ? ipbuf : "invalid",
            far->forwardingParameters.outerHeaderCreation.teid,
            copied ? "yes" : "no");
+}
+
+/* ---- role swap v2: stable slots + End Marker ---------------------------- */
+
+#define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+    fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); return 1; } } while (0)
+
+static UpfDlPathEntry mk_path(uint32_t far_id, const char *ip, uint32_t teid) {
+    UpfDlPathEntry e;
+    memset(&e, 0, sizeof(e));
+    e.far_id = far_id;
+    e.teid = teid;
+    inet_pton(AF_INET, ip, &e.outer_ip);
+    return e;
+}
+
+/* Leg (teid) chosen for hash h, for h = 0..7, written into out[]. */
+static void leg_map(const UpfDlPathSet *set, uint32_t out[8]) {
+    for (uint32_t h = 0; h < 8; h++) {
+        const UpfDlPathEntry *e = UpfDlPathSetGetByHash(set, h);
+        out[h] = e ? e->teid : 0;
+    }
+}
+
+static const UpfDlPathEntry *find_teid(const UpfDlPathSet *set, uint32_t teid) {
+    for (uint8_t i = 0; i < set->count; i++) {
+        if (set->entries[i].teid == teid) return &set->entries[i];
+    }
+    return NULL;
+}
+
+static int roleswap_v2_tests(void) {
+    UpfSession s;
+    UpfDlPathSync sync;
+    UpfDlPathRemoved rm[MAX_DL_PATHS];
+    uint32_t map0[8], map[8];
+    uint8_t n;
+    const uint32_t P = 1, D = 2, D2 = 3;
+    const uint32_t GNB_TEID = 100, N3IWF_TEID = 200, GNB2_TEID = 300;
+
+    memset(&s, 0, sizeof(s));
+    s.index = 7;
+    s.upfSeid = 77;
+
+    /* 1. fresh session: gNB primary + N3IWF DC in one sync -> slots 0/1 */
+    UpfDlPathSyncInit(&sync, &s);
+    sync.desired[0] = mk_path(P, "192.168.6.2", GNB_TEID);
+    sync.desired[1] = mk_path(D, "192.168.6.1", N3IWF_TEID);
+    sync.count = 2;
+    n = UpfDlPathApplySync(&s.dl_paths, &sync, rm, MAX_DL_PATHS);
+    CHECK(n == 0 && s.dl_paths.count == 2, "fresh: n=%u count=%u", n, s.dl_paths.count);
+    CHECK(find_teid(&s.dl_paths, GNB_TEID)->slot == 0, "fresh: gNB slot");
+    CHECK(find_teid(&s.dl_paths, N3IWF_TEID)->slot == 1, "fresh: N3IWF slot");
+    leg_map(&s.dl_paths, map0);
+    for (uint32_t h = 0; h < 8; h++) {
+        /* legacy rule: index = hash % 2, index 0 = primary */
+        CHECK(map0[h] == ((h & 1) ? N3IWF_TEID : GNB_TEID), "fresh: legacy mapping h=%u", h);
+    }
+    printf("SELFTEST v2: fresh session slots gNB=0 N3IWF=1, legacy mapping kept\n");
+
+    /* 2. role swap in one PathSwitch: FAR P gNB->N3IWF, FAR D N3IWF->gNB,
+     *    SNDEM=1 on both: no path disappears -> no End Marker, no flow moves */
+    UpfDlPathSyncInit(&sync, &s);
+    sync.desired[0] = mk_path(P, "192.168.6.1", N3IWF_TEID);
+    sync.desired[1] = mk_path(D, "192.168.6.2", GNB_TEID);
+    sync.count = 2;
+    UpfDlPathSyncAddId(sync.em_far_ids, &sync.em_count, P);
+    UpfDlPathSyncAddId(sync.em_far_ids, &sync.em_count, D);
+    n = UpfDlPathApplySync(&s.dl_paths, &sync, rm, MAX_DL_PATHS);
+    CHECK(n == 0, "swap: removed=%u", n);
+    leg_map(&s.dl_paths, map);
+    CHECK(memcmp(map, map0, sizeof(map)) == 0, "swap: a flow changed leg");
+    CHECK(find_teid(&s.dl_paths, GNB_TEID)->far_id == D, "swap: far id follows role");
+    printf("SELFTEST v2: role swap moves no flow and sends no End Marker\n");
+
+    /* 3. release the gNB SN leg (phase 1): FAR D DROP + SNDEM (its PDR removed) */
+    UpfDlPathSyncInit(&sync, &s);
+    sync.desired[0] = mk_path(P, "192.168.6.1", N3IWF_TEID);
+    sync.count = 1;
+    UpfDlPathSyncAddId(sync.em_far_ids, &sync.em_count, P);
+    UpfDlPathSyncAddId(sync.em_far_ids, &sync.em_count, D);
+    UpfDlPathSyncAddId(sync.released_far_ids, &sync.released_count, D);
+    n = UpfDlPathApplySync(&s.dl_paths, &sync, rm, MAX_DL_PATHS);
+    CHECK(n == 1 && rm[0].path.teid == GNB_TEID && rm[0].send_end_marker,
+          "release: n=%u em=%d", n, n ? rm[0].send_end_marker : -1);
+    CHECK(s.dl_paths.count == 1 && s.dl_paths.entries[0].slot == 1, "release: N3IWF keeps slot 1");
+    leg_map(&s.dl_paths, map);
+    for (uint32_t h = 0; h < 8; h++) CHECK(map[h] == N3IWF_TEID, "release: h=%u not on N3IWF", h);
+    {
+        /* a DL PDR still pointing at the DROPped released FAR keeps forwarding */
+        UpfFAR drop_far, copy, *eff;
+        fill_dl_far(&drop_far, D, "192.168.6.2", GNB_TEID);
+        drop_far.applyAction = UPDK_FAR_APPLY_ACTION_DROP;
+        eff = UpfSessionSelectDlFarByHash(&s, &drop_far, 0, &copy);
+        CHECK(eff == &copy && (eff->applyAction & 0x07) == UPDK_FAR_APPLY_ACTION_FORW &&
+              eff->forwardingParameters.outerHeaderCreation.teid == N3IWF_TEID,
+              "release: released DROP FAR not redirected");
+        /* an unrelated DROP FAR stays DROP */
+        drop_far.farId = 99;
+        eff = UpfSessionSelectDlFarByHash(&s, &drop_far, 0, &copy);
+        CHECK(eff == &drop_far, "release: unrelated DROP FAR redirected");
+    }
+    printf("SELFTEST v2: release -> End Marker for gNB teid, all flows on N3IWF\n");
+
+    /* 4. phase 2: Remove FAR D (and the DC UL FAR): path already gone ->
+     *    no second End Marker; released list cleared */
+    UpfDlPathSyncInit(&sync, &s);
+    sync.desired[0] = mk_path(P, "192.168.6.1", N3IWF_TEID);
+    sync.count = 1;
+    UpfDlPathSyncAddId(sync.em_far_ids, &sync.em_count, D);
+    UpfDlPathSyncAddId(sync.removed_far_ids, &sync.removed_count, D);
+    n = UpfDlPathApplySync(&s.dl_paths, &sync, rm, MAX_DL_PATHS);
+    CHECK(n == 0, "phase2: removed=%u", n);
+    CHECK(s.dl_paths.released_count == 0, "phase2: released list not cleared");
+    printf("SELFTEST v2: phase 2 removal sends no second End Marker\n");
+
+    /* 5. swap back: new gNB path as primary, N3IWF as DC (new FAR id) ->
+     *    gNB takes free slot 0, mapping by leg equals the original */
+    UpfDlPathSyncInit(&sync, &s);
+    sync.desired[0] = mk_path(P, "192.168.6.4", GNB2_TEID);
+    sync.desired[1] = mk_path(D2, "192.168.6.1", N3IWF_TEID);
+    sync.count = 2;
+    UpfDlPathSyncAddId(sync.em_far_ids, &sync.em_count, P);
+    n = UpfDlPathApplySync(&s.dl_paths, &sync, rm, MAX_DL_PATHS);
+    CHECK(n == 0, "swapback: removed=%u", n);
+    CHECK(find_teid(&s.dl_paths, GNB2_TEID)->slot == 0, "swapback: gNB slot");
+    CHECK(find_teid(&s.dl_paths, N3IWF_TEID)->slot == 1, "swapback: N3IWF slot");
+    leg_map(&s.dl_paths, map);
+    for (uint32_t h = 0; h < 8; h++) {
+        CHECK((map[h] == N3IWF_TEID) == (map0[h] == N3IWF_TEID), "swapback: h=%u leg differs", h);
+    }
+    printf("SELFTEST v2: swap back restores the original flow->leg mapping\n");
+
+    /* 6. re-point without SNDEM: path removed, no End Marker;
+     *    with SNDEM (PathSwitch MN->MN'): End Marker to the old gNB */
+    UpfDlPathSyncInit(&sync, &s);
+    sync.desired[0] = mk_path(P, "192.168.6.2", GNB_TEID);
+    sync.desired[1] = mk_path(D2, "192.168.6.1", N3IWF_TEID);
+    sync.count = 2;
+    n = UpfDlPathApplySync(&s.dl_paths, &sync, rm, MAX_DL_PATHS);
+    CHECK(n == 1 && rm[0].path.teid == GNB2_TEID && !rm[0].send_end_marker, "repoint no SNDEM");
+    CHECK(find_teid(&s.dl_paths, GNB_TEID)->slot == 0, "repoint: new path takes freed slot");
+    UpfDlPathSyncInit(&sync, &s);
+    sync.desired[0] = mk_path(P, "192.168.6.4", GNB2_TEID);
+    sync.desired[1] = mk_path(D2, "192.168.6.1", N3IWF_TEID);
+    sync.count = 2;
+    UpfDlPathSyncAddId(sync.em_far_ids, &sync.em_count, P);
+    n = UpfDlPathApplySync(&s.dl_paths, &sync, rm, MAX_DL_PATHS);
+    CHECK(n == 1 && rm[0].path.teid == GNB_TEID && rm[0].send_end_marker, "repoint SNDEM");
+    printf("SELFTEST v2: re-point sends an End Marker only with SNDEM\n");
+
+    /* 7. collect from a FAR list (order = primary first, dedupe ip/teid,
+     *    non-FORW and CORE FARs skipped) */
+    {
+        UpfFAR f1, f2, f3, f4;
+        UpfSession ls;
+        list_t fl;
+        list_node_t nodes[4];
+        memset(&ls, 0, sizeof(ls));
+        memset(&fl, 0, sizeof(fl));
+        memset(nodes, 0, sizeof(nodes));
+        ls.far_list = &fl;   /* built by hand: list_new() needs the DPDK heap */
+        fill_dl_far(&f1, 11, "192.168.6.2", 500);
+        fill_dl_far(&f2, 12, "192.168.6.1", 600);
+        fill_dl_far(&f3, 13, "192.168.6.2", 500);       /* same path as f1 */
+        fill_dl_far(&f4, 14, "192.168.6.9", 700);
+        f4.applyAction = UPDK_FAR_APPLY_ACTION_DROP;
+        nodes[0].val = &f1; nodes[1].val = &f2; nodes[2].val = &f3; nodes[3].val = &f4;
+        for (int i = 0; i < 4; i++) {
+            nodes[i].prev = i ? &nodes[i - 1] : NULL;
+            nodes[i].next = i < 3 ? &nodes[i + 1] : NULL;
+        }
+        fl.head = &nodes[0];
+        fl.tail = &nodes[3];
+        fl.len = 4;
+        UpfDlPathSyncInit(&sync, &ls);
+        UpfDlPathSyncCollect(&sync, &ls);
+        CHECK(sync.count == 2 && sync.desired[0].far_id == 11 && sync.desired[1].far_id == 12,
+              "collect: count=%u", sync.count);
+        /* both FARs on one path while one of them moves away: the path stays */
+        UpfDlPathSet set;
+        memset(&set, 0, sizeof(set));
+        UpfDlPathApplySync(&set, &sync, rm, MAX_DL_PATHS);
+        f1.forwardingParameters.outerHeaderCreation.teid = 501;
+        UpfDlPathSyncInit(&sync, &ls);
+        UpfDlPathSyncAddId(sync.em_far_ids, &sync.em_count, 11);
+        UpfDlPathSyncCollect(&sync, &ls);
+        n = UpfDlPathApplySync(&set, &sync, rm, MAX_DL_PATHS);
+        CHECK(n == 0 && find_teid(&set, 500) && find_teid(&set, 500)->far_id == 13 &&
+              find_teid(&set, 500)->slot == 0, "collect: shared path lost");
+    }
+    printf("SELFTEST v2: FAR-list collection and shared-path rule ok\n");
+
+    /* 8. End Marker frame */
+    {
+        uint8_t buf[64];
+        struct in_addr src, dst;
+        inet_pton(AF_INET, "192.168.4.2", &src);
+        inet_pton(AF_INET, "192.168.6.2", &dst);
+        uint16_t len = UpfBuildEndMarker(buf, sizeof(buf), src.s_addr, dst.s_addr, 0x01020304u);
+        static const uint8_t want_udp_gtp[16] = {
+            0x08, 0x68, 0x08, 0x68, 0x00, 0x10, 0x00, 0x00,     /* UDP 2152->2152 len 16 */
+            0x30, 0xfe, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04 };   /* GTPv1 EM, len 0, TEID */
+        CHECK(len == 36, "em: len=%u", len);
+        CHECK(buf[0] == 0x45 && buf[9] == 17 && buf[2] == 0 && buf[3] == 36, "em: ip header");
+        CHECK(memcmp(buf + 12, &src, 4) == 0 && memcmp(buf + 16, &dst, 4) == 0, "em: ip addrs");
+        {
+            uint32_t sum = 0;
+            for (int i = 0; i < 20; i += 2) sum += (uint32_t)(buf[i] << 8 | buf[i + 1]);
+            while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+            CHECK(sum == 0xffff, "em: ip checksum 0x%x", sum);
+        }
+        CHECK(memcmp(buf + 20, want_udp_gtp, sizeof(want_udp_gtp)) == 0, "em: udp/gtp bytes");
+        CHECK(UpfBuildEndMarker(buf, 10, 0, 0, 1) == 0, "em: short buffer");
+    }
+    printf("SELFTEST v2: End Marker frame ok\n");
+    return 0;
 }
 
 int main(void) {
@@ -178,6 +396,10 @@ int main(void) {
                         effective_far == &selected_far_copy);
     if (effective_far != &master_far) {
         fprintf(stderr, "single-path fallback should return base FAR\n");
+        return 1;
+    }
+
+    if (roleswap_v2_tests() != 0) {
         return 1;
     }
 

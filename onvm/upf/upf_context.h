@@ -1,6 +1,8 @@
 #ifndef __UPF_CONTEXT_H__
 #define __UPF_CONTEXT_H__
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <netinet/in.h>
 #include <net/if.h>
@@ -49,12 +51,48 @@ typedef struct {
     uint32_t        far_id;
     uint32_t        teid;       /* host byte order */
     struct in_addr  outer_ip;   /* network byte order */
+    uint8_t         slot;       /* stable hash slot, kept while the path exists */
 } UpfDlPathEntry;
 
+/* Owned by upf_u: only upf_u writes it, at a burst boundary, when it
+ * applies a UPF_EVENT_DL_PATH_SYNC posted by upf_c (see UpfDlPathApplySync). */
 typedef struct {
     UpfDlPathEntry  entries[MAX_DL_PATHS];
     uint8_t         count;
+    /* DL access FARs that were released with ApplyAction=DROP + SNDEM.
+     * A DL PDR that still points at such a FAR (until the SMF removes it
+     * and the classifier flips) is steered to the remaining paths instead
+     * of dropping the UE's traffic. */
+    uint32_t        released_far_ids[MAX_DL_PATHS];
+    uint8_t         released_count;
 } UpfDlPathSet;
+
+#define UPF_DL_SYNC_MAX_IDS 8
+
+/* upf_c -> upf_u: the session's DL path set after a whole PFCP
+ * establishment/modification. Allocated with rte_malloc by upf_c, freed by
+ * upf_u. desired[] is in FAR-list order (primary first). */
+typedef struct {
+    uint64_t        upf_seid;
+    int32_t         sess_index;
+    uint8_t         count;
+    UpfDlPathEntry  desired[MAX_DL_PATHS];      /* slot ignored */
+    uint8_t         em_count;                   /* FARs whose old path may get an End Marker */
+    uint32_t        em_far_ids[UPF_DL_SYNC_MAX_IDS];   /* SNDEM=1 or removed */
+    uint8_t         released_count;             /* updated to DROP with SNDEM=1 */
+    uint32_t        released_far_ids[UPF_DL_SYNC_MAX_IDS];
+    uint8_t         removed_count;              /* Remove FAR in this message */
+    uint32_t        removed_far_ids[UPF_DL_SYNC_MAX_IDS];
+} UpfDlPathSync;
+
+/* One path that disappeared in UpfDlPathApplySync. */
+typedef struct {
+    UpfDlPathEntry  path;           /* old entry (far_id = FAR that used it) */
+    bool            send_end_marker;
+} UpfDlPathRemoved;
+
+#define UPF_GTPU_END_MARKER     254
+#define UPF_END_MARKER_L3_LEN   (20 + 8 + 8)   /* IPv4 + UDP + GTPv1-U */
 
 typedef enum _UpfEvent {
 
@@ -240,6 +278,26 @@ bool UpfFarIsDlAccessCandidate(const UpfFAR *far);
 Status UpfSessionUpsertDlPathFromFar(UpfSession *session, const UpfFAR *far);
 Status UpfSessionRemoveDlPathByFarID(UpfSession *session, uint32_t far_id);
 const UpfDlPathEntry *UpfSessionGetDlPathByHash(const UpfSession *session, uint32_t hash);
+const UpfDlPathEntry *UpfDlPathSetGetByHash(const UpfDlPathSet *set, uint32_t hash);
+
+/* Pure helpers for the NR-DC DL path set (unit-tested in nrdc_selftest). */
+void UpfDlPathSyncInit(UpfDlPathSync *sync, const UpfSession *session);
+void UpfDlPathSyncAddId(uint32_t *ids, uint8_t *count, uint32_t far_id);
+/* Fill sync->desired from the session FAR list (call after the whole
+ * PFCP message has been applied). */
+void UpfDlPathSyncCollect(UpfDlPathSync *sync, const UpfSession *session);
+/* Apply a sync to a path set: keep slots of surviving (ip,teid) paths,
+ * give new paths the lowest free slot in desired order, report removed
+ * paths (send_end_marker when its FAR is in em_far_ids). Returns the
+ * number of removed[] entries written. */
+uint8_t UpfDlPathApplySync(UpfDlPathSet *set, const UpfDlPathSync *sync,
+                           UpfDlPathRemoved *removed, uint8_t removed_cap);
+bool UpfDlPathSetIsReleasedFar(const UpfDlPathSet *set, uint32_t far_id);
+/* Build IPv4/UDP/GTP-U End Marker (type 254, no payload) into buf.
+ * Addresses in network byte order, teid in host order. Returns the
+ * length written (UPF_END_MARKER_L3_LEN) or 0. */
+uint16_t UpfBuildEndMarker(uint8_t *buf, size_t cap, uint32_t src_ip_be,
+                           uint32_t dst_ip_be, uint32_t teid);
 UpfFAR *UpfSessionSelectDlFarByHash(const UpfSession *session, UpfFAR *base_far,
                                     uint32_t hash, UpfFAR *far_copy);
 

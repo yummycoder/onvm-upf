@@ -13,6 +13,8 @@
 #include <rte_byteorder.h>
 #include <rte_memzone.h>
 #include <rte_malloc.h>
+#include <rte_ip.h>
+#include <rte_udp.h>
 
 #include "utlt_debug.h"
 #include "utlt_pool.h"
@@ -62,6 +64,29 @@ UpfSessionFindDlPathSlot(const UpfSession *session, uint32_t far_id) {
     return -1;
 }
 
+static const char *
+DlPathIpStr(struct in_addr ip, char *buf, size_t len) {
+    return inet_ntop(AF_INET, &ip, buf, len) ? buf : "invalid";
+}
+
+/* Lowest hash slot not used by any entry of the set. */
+static uint8_t
+DlPathFreeSlot(const UpfDlPathSet *set) {
+    for (uint8_t slot = 0; slot < MAX_DL_PATHS; slot++) {
+        bool used = false;
+        for (uint8_t i = 0; i < set->count; i++) {
+            if (set->entries[i].slot == slot) {
+                used = true;
+                break;
+            }
+        }
+        if (!used) {
+            return slot;
+        }
+    }
+    return 0;
+}
+
 bool UpfFarIsDlAccessCandidate(const UpfFAR *far) {
     const UPDK_ForwardingParameters *forwarding;
 
@@ -91,6 +116,8 @@ bool UpfFarIsDlAccessCandidate(const UpfFAR *far) {
     return true;
 }
 
+/* Legacy per-FAR update (kept for the self-test; the UPF uses the
+ * whole-message UpfDlPathSyncCollect/UpfDlPathApplySync pair instead). */
 Status UpfSessionUpsertDlPathFromFar(UpfSession *session, const UpfFAR *far) {
     int slot;
     UpfDlPathEntry *entry;
@@ -109,7 +136,9 @@ Status UpfSessionUpsertDlPathFromFar(UpfSession *session, const UpfFAR *far) {
                          session->index, far->farId);
             return STATUS_ERROR;
         }
+        uint8_t hash_slot = DlPathFreeSlot(&session->dl_paths);
         slot = session->dl_paths.count++;
+        session->dl_paths.entries[slot].slot = hash_slot;
     }
 
     entry = &session->dl_paths.entries[slot];
@@ -119,11 +148,11 @@ Status UpfSessionUpsertDlPathFromFar(UpfSession *session, const UpfFAR *far) {
 
     {
         char ipbuf[INET_ADDRSTRLEN];
-        UTLT_Info("DL path upsert: session=%d slot=%d far_id=%u outer_dst=%s teid=%u count=%u",
+        UTLT_Info("DL path upsert: session=%d slot=%u far_id=%u outer_dst=%s teid=%u count=%u",
                   session->index,
-                  slot,
+                  entry->slot,
                   entry->far_id,
-                  inet_ntop(AF_INET, &entry->outer_ip, ipbuf, sizeof(ipbuf)) ? ipbuf : "invalid",
+                  DlPathIpStr(entry->outer_ip, ipbuf, sizeof(ipbuf)),
                   entry->teid,
                   session->dl_paths.count);
     }
@@ -141,6 +170,8 @@ Status UpfSessionRemoveDlPathByFarID(UpfSession *session, uint32_t far_id) {
         return STATUS_OK;
     }
 
+    /* Entries keep their own hash slot, so compacting the array does not
+     * move any flow of the surviving paths. */
     if ((uint8_t)(slot + 1) < session->dl_paths.count) {
         memmove(&session->dl_paths.entries[slot],
                 &session->dl_paths.entries[slot + 1],
@@ -158,59 +189,303 @@ Status UpfSessionRemoveDlPathByFarID(UpfSession *session, uint32_t far_id) {
     return STATUS_OK;
 }
 
-const UpfDlPathEntry *UpfSessionGetDlPathByHash(const UpfSession *session, uint32_t hash) {
-    if (!session || session->dl_paths.count == 0) {
+const UpfDlPathEntry *UpfDlPathSetGetByHash(const UpfDlPathSet *set, uint32_t hash) {
+    uint8_t nslots = 0;
+
+    if (!set || set->count == 0) {
         return NULL;
     }
+    if (set->count == 1) {
+        return &set->entries[0];   /* one path: every flow goes to it */
+    }
 
-    return &session->dl_paths.entries[hash % session->dl_paths.count];
+    for (uint8_t i = 0; i < set->count; i++) {
+        if ((uint8_t)(set->entries[i].slot + 1) > nslots) {
+            nslots = (uint8_t)(set->entries[i].slot + 1);
+        }
+    }
+    /* Two paths in slots {0,1}: hash & 1, identical to the old
+     * "index = hash % count" with index 0 = primary. */
+    uint8_t want = (uint8_t)(hash % nslots);
+    for (uint8_t i = 0; i < set->count; i++) {
+        if (set->entries[i].slot == want) {
+            return &set->entries[i];
+        }
+    }
+    /* Hole in the slot space (only with >2 paths): fall back. */
+    return &set->entries[hash % set->count];
+}
+
+const UpfDlPathEntry *UpfSessionGetDlPathByHash(const UpfSession *session, uint32_t hash) {
+    if (!session) {
+        return NULL;
+    }
+    return UpfDlPathSetGetByHash(&session->dl_paths, hash);
+}
+
+static bool
+DlIdListHas(const uint32_t *ids, uint8_t count, uint32_t far_id) {
+    for (uint8_t i = 0; i < count; i++) {
+        if (ids[i] == far_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool UpfDlPathSetIsReleasedFar(const UpfDlPathSet *set, uint32_t far_id) {
+    return set && DlIdListHas(set->released_far_ids, set->released_count, far_id);
 }
 
 UpfFAR *UpfSessionSelectDlFarByHash(const UpfSession *session, UpfFAR *base_far,
                                     uint32_t hash, UpfFAR *far_copy) {
+    const UpfDlPathSet *set;
     const UpfDlPathEntry *selected_path;
-    uint32_t base_far_id;
-    bool copied = false;
+    uint8_t action;
+    bool redirect_drop = false;
 
-    if (!session || !base_far || session->dl_paths.count <= 1) {
+    if (!session || !base_far) {
+        return base_far;
+    }
+    set = &session->dl_paths;
+    if (set->count == 0) {
+        return base_far;
+    }
+    if (!(base_far->flags.forwardingParameters &&
+          base_far->forwardingParameters.flags.outerHeaderCreation &&
+          base_far->forwardingParameters.outerHeaderCreation.description ==
+              UPDK_OUTER_HEADER_CREATION_DESCRIPTION_GTPU_UDP_IPV4)) {
         return base_far;
     }
 
-    base_far_id = base_far->farId;
-    selected_path = UpfSessionGetDlPathByHash(session, hash);
+    action = base_far->applyAction & 0x07;
+    if (action == UPDK_FAR_APPLY_ACTION_DROP) {
+        /* A DL FAR being released (DROP + SNDEM) while its PDR is still in
+         * the classifier snapshot: keep the UE's traffic on the remaining
+         * paths. Plain DROP FARs (gating, deactivation) are untouched. */
+        bool in_set = UpfSessionFindDlPathSlot(session, base_far->farId) >= 0;
+        if (!in_set && !UpfDlPathSetIsReleasedFar(set, base_far->farId)) {
+            return base_far;
+        }
+        redirect_drop = true;
+    } else if (action == UPDK_FAR_APPLY_ACTION_BUFF) {
+        /* Buffering: unchanged legacy behaviour (override only with DC). */
+        if (set->count <= 1) {
+            return base_far;
+        }
+    } else if (action != UPDK_FAR_APPLY_ACTION_FORW) {
+        return base_far;
+    }
+
+    selected_path = UpfDlPathSetGetByHash(set, hash);
     if (!selected_path) {
         return base_far;
     }
 
-    if (!(base_far->flags.forwardingParameters &&
-          base_far->forwardingParameters.flags.outerHeaderCreation)) {
-        return base_far;
-    }
-
-    if (base_far->forwardingParameters.outerHeaderCreation.teid != selected_path->teid ||
+    if (redirect_drop ||
+        base_far->forwardingParameters.outerHeaderCreation.teid != selected_path->teid ||
         base_far->forwardingParameters.outerHeaderCreation.ipv4.s_addr != selected_path->outer_ip.s_addr) {
         UTLT_Assert(far_copy, return base_far, "far_copy buffer is required for DL FAR override");
         memcpy(far_copy, base_far, sizeof(*far_copy));
         far_copy->forwardingParameters.outerHeaderCreation.teid = selected_path->teid;
         far_copy->forwardingParameters.outerHeaderCreation.ipv4 = selected_path->outer_ip;
+        if (redirect_drop) {
+            far_copy->applyAction = UPDK_FAR_APPLY_ACTION_FORW;
+        }
         base_far = far_copy;
-        copied = true;
     }
 
-    {
-        char ipbuf[INET_ADDRSTRLEN];
-        UTLT_Info("DL path select: session=%d hash=%u base_far_id=%u selected_far_id=%u outer_dst=%s teid=%u count=%u copied=%s",
-                  session->index,
-                  hash,
-                  base_far_id,
-                  selected_path->far_id,
-                  inet_ntop(AF_INET, &selected_path->outer_ip, ipbuf, sizeof(ipbuf)) ? ipbuf : "invalid",
-                  selected_path->teid,
-                  session->dl_paths.count,
-                  copied ? "yes" : "no");
-    }
+    UTLT_Debug("DL path select: session=%d hash=%u far_id=%u slot=%u teid=%u count=%u",
+               session->index, hash, selected_path->far_id, selected_path->slot,
+               selected_path->teid, set->count);
 
     return base_far;
+}
+
+void UpfDlPathSyncInit(UpfDlPathSync *sync, const UpfSession *session) {
+    if (!sync) {
+        return;
+    }
+    memset(sync, 0, sizeof(*sync));
+    if (session) {
+        sync->upf_seid = session->upfSeid;
+        sync->sess_index = session->index;
+    }
+}
+
+void UpfDlPathSyncAddId(uint32_t *ids, uint8_t *count, uint32_t far_id) {
+    if (!ids || !count || DlIdListHas(ids, *count, far_id)) {
+        return;
+    }
+    if (*count >= UPF_DL_SYNC_MAX_IDS) {
+        UTLT_Warning("DL path sync: id list full, FAR ID[%u] ignored", far_id);
+        return;
+    }
+    ids[(*count)++] = far_id;
+}
+
+void UpfDlPathSyncCollect(UpfDlPathSync *sync, const UpfSession *session) {
+    const list_node_t *node;
+
+    if (!sync || !session || !session->far_list) {
+        return;
+    }
+    sync->count = 0;
+    /* Walk the nodes directly (no iterator allocation). */
+    for (node = session->far_list->head; node; node = node->next) {
+        const UpfFAR *far = (const UpfFAR *)node->val;
+        bool dup = false;
+
+        if (!UpfFarIsDlAccessCandidate(far)) {
+            continue;
+        }
+        for (uint8_t i = 0; i < sync->count; i++) {
+            if (sync->desired[i].teid == far->forwardingParameters.outerHeaderCreation.teid &&
+                sync->desired[i].outer_ip.s_addr ==
+                    far->forwardingParameters.outerHeaderCreation.ipv4.s_addr) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        if (sync->count >= MAX_DL_PATHS) {
+            UTLT_Warning("DL path sync: session=%d more than %d DL paths, FAR ID[%u] ignored",
+                         session->index, MAX_DL_PATHS, far->farId);
+            continue;
+        }
+        UpfDlPathEntry *d = &sync->desired[sync->count++];
+        d->far_id = far->farId;
+        d->teid = far->forwardingParameters.outerHeaderCreation.teid;
+        d->outer_ip = far->forwardingParameters.outerHeaderCreation.ipv4;
+        d->slot = 0;
+    }
+}
+
+uint8_t UpfDlPathApplySync(UpfDlPathSet *set, const UpfDlPathSync *sync,
+                           UpfDlPathRemoved *removed, uint8_t removed_cap) {
+    UpfDlPathSet next;
+    bool matched[MAX_DL_PATHS] = {false};
+    uint8_t n_removed = 0;
+
+    if (!set || !sync) {
+        return 0;
+    }
+    memset(&next, 0, sizeof(next));
+
+    /* 1. Surviving paths (matched by outer IP + TEID, not by FAR role)
+     *    keep their slot; the FAR id follows the FAR that now uses it. */
+    for (uint8_t i = 0; i < set->count; i++) {
+        const UpfDlPathEntry *old = &set->entries[i];
+        int hit = -1;
+        for (uint8_t j = 0; j < sync->count && j < MAX_DL_PATHS; j++) {
+            if (!matched[j] && sync->desired[j].teid == old->teid &&
+                sync->desired[j].outer_ip.s_addr == old->outer_ip.s_addr) {
+                hit = j;
+                break;
+            }
+        }
+        if (hit >= 0) {
+            matched[hit] = true;
+            UpfDlPathEntry *e = &next.entries[next.count++];
+            *e = sync->desired[hit];
+            e->slot = old->slot;
+        } else if (removed && n_removed < removed_cap) {
+            removed[n_removed].path = *old;
+            removed[n_removed].send_end_marker =
+                DlIdListHas(sync->em_far_ids, sync->em_count, old->far_id);
+            n_removed++;
+        }
+    }
+
+    /* 2. New paths take the lowest free slot, in desired (FAR-list) order:
+     *    for a fresh session primary -> 0, DC -> 1. */
+    for (uint8_t j = 0; j < sync->count && j < MAX_DL_PATHS; j++) {
+        if (matched[j] || next.count >= MAX_DL_PATHS) {
+            continue;
+        }
+        UpfDlPathEntry *e = &next.entries[next.count];
+        uint8_t slot = DlPathFreeSlot(&next);
+        *e = sync->desired[j];
+        e->slot = slot;
+        next.count++;
+    }
+
+    /* 3. Released FARs: old list + newly released, minus removed FARs and
+     *    FARs that forward again. */
+    for (uint8_t i = 0; i < set->released_count; i++) {
+        UpfDlPathSyncAddId(next.released_far_ids, &next.released_count,
+                           set->released_far_ids[i]);
+    }
+    for (uint8_t i = 0; i < sync->released_count; i++) {
+        UpfDlPathSyncAddId(next.released_far_ids, &next.released_count,
+                           sync->released_far_ids[i]);
+    }
+    {
+        uint8_t w = 0;
+        for (uint8_t i = 0; i < next.released_count; i++) {
+            uint32_t id = next.released_far_ids[i];
+            bool forwarding = false;
+            for (uint8_t k = 0; k < next.count; k++) {
+                if (next.entries[k].far_id == id) {
+                    forwarding = true;
+                }
+            }
+            if (forwarding || DlIdListHas(sync->removed_far_ids, sync->removed_count, id)) {
+                continue;
+            }
+            if (w < MAX_DL_PATHS) {
+                next.released_far_ids[w++] = id;
+            }
+        }
+        for (uint8_t i = w; i < MAX_DL_PATHS; i++) {
+            next.released_far_ids[i] = 0;
+        }
+        next.released_count = w;
+    }
+
+    *set = next;
+    return n_removed;
+}
+
+uint16_t UpfBuildEndMarker(uint8_t *buf, size_t cap, uint32_t src_ip_be,
+                           uint32_t dst_ip_be, uint32_t teid) {
+    struct rte_ipv4_hdr *ip;
+    struct rte_udp_hdr *udp;
+    uint8_t *gtp;
+
+    if (!buf || cap < UPF_END_MARKER_L3_LEN) {
+        return 0;
+    }
+    memset(buf, 0, UPF_END_MARKER_L3_LEN);
+    ip = (struct rte_ipv4_hdr *)buf;
+    udp = (struct rte_udp_hdr *)(buf + sizeof(*ip));
+    gtp = buf + sizeof(*ip) + sizeof(*udp);
+
+    ip->version_ihl = 0x45;
+    ip->time_to_live = 64;
+    ip->next_proto_id = IPPROTO_UDP;
+    ip->total_length = rte_cpu_to_be_16(UPF_END_MARKER_L3_LEN);
+    ip->src_addr = src_ip_be;
+    ip->dst_addr = dst_ip_be;
+    ip->hdr_checksum = rte_ipv4_cksum(ip);
+
+    udp->src_port = rte_cpu_to_be_16(GTPV1_U_UDP_PORT);
+    udp->dst_port = rte_cpu_to_be_16(GTPV1_U_UDP_PORT);
+    udp->dgram_len = rte_cpu_to_be_16(8 + 8);
+    udp->dgram_cksum = 0;
+
+    gtp[0] = 0x30;                    /* v1, PT=1, no E/S/PN */
+    gtp[1] = UPF_GTPU_END_MARKER;     /* 254 */
+    gtp[2] = 0;                       /* length = 0 (no payload) */
+    gtp[3] = 0;
+    gtp[4] = (uint8_t)(teid >> 24);
+    gtp[5] = (uint8_t)(teid >> 16);
+    gtp[6] = (uint8_t)(teid >> 8);
+    gtp[7] = (uint8_t)teid;
+
+    return UPF_END_MARKER_L3_LEN;
 }
 
 
