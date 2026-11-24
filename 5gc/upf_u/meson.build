@@ -7,7 +7,8 @@ sources = files(
     'upf_u_shaper.c',
     'upf_u_nat.c',
     'upf_u_helper.c',
-    'upf_u_n3iwf.c'
+    'upf_u_n3iwf.c',
+    'upf_u_endmarker.c'
 )
 
 upf_u_link_deps = [

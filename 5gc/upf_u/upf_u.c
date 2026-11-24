@@ -17,6 +17,7 @@
 */
 
 #include <errno.h>
+#include <inttypes.h>
 #include <getopt.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -59,6 +60,7 @@
 #include "upf_u_n3iwf.h"
 #include "upf_u_shaper.h"
 #include "upf_u_trtcm.h"
+#include "upf_u_endmarker.h"
 
 #define NF_TAG "upf_u"
 
@@ -1044,6 +1046,15 @@ msg_handler(void *msg_data, struct onvm_nf_local_ctx *nf_local_ctx) {
         return;
     }
 
+    /* NR-DC: CP posts the DL path set after a whole PFCP message. upf_u
+     * owns session->dl_paths; applying it here is at a burst boundary. */
+    if (e && (uint32_t)e->type == UPF_EVENT_DL_PATH_SYNC) {
+        upf_u_dl_path_sync((UpfDlPathSync *)(uintptr_t)e->arg0,
+                           nf_local_ctx->nf);
+        rte_free(e);
+        return;
+    }
+
     /* EVENT drain: CP tells us BUFF→FORW for a specific session */
     if (e && (uint32_t)e->type == UPF_EVENT_CLEAR_AND_DRAIN) {
         struct onvm_nf *nf = nf_local_ctx->nf;
@@ -1075,6 +1086,9 @@ callback_handler(struct onvm_nf_local_ctx *nf_local_ctx) {
     cur_p = rte_get_tsc_cycles();
 
     upf_u_shaper_drain(nf);
+    /* After the shaper drain: an End Marker leaves only once the data
+     * already encapsulated for its path has been handed to the same exit. */
+    upf_u_em_poll(nf);
 
     if (unlikely(cur_p - last_p > rte_get_timer_hz())) {
         last_p = cur_p;
@@ -1082,6 +1096,7 @@ callback_handler(struct onvm_nf_local_ctx *nf_local_ctx) {
         UTLT_Debug("act out: %d", nf->stats.act_out);
         UTLT_Debug("buffered: %d", nf->stats.tx_buffer);
         upf_u_shaper_log_stats();
+        UTLT_Debug("end markers sent: %" PRIu64, upf_u_em_sent_total());
     }
 
     return 0;

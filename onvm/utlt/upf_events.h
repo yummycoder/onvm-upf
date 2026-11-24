@@ -20,6 +20,7 @@
 enum {
         UPF_EVENT_SET_BUFFER       = 0xA0,
         UPF_EVENT_CLEAR_AND_DRAIN  = 0xA1,
+        UPF_EVENT_DL_PATH_SYNC     = 0xA2,   /* arg0 = UpfDlPathSync* (rte_malloc, upf_u frees) */
         EVT_CLS_GC_REQ = 0x4201,
         EVT_CLS_GC_ACK = 0x4202,
 };

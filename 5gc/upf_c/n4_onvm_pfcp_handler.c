@@ -856,10 +856,8 @@ Status UpfN4HandleCreateFar(UpfSession *session, CreateFAR *createFar) {
     UTLT_Assert(UpfFARRegisterToSession(session, upfFar) == STATUS_OK,
                 return STATUS_ERROR,
                 "UpfFARRegisterToSession failed");
-    if (UpfSessionUpsertDlPathFromFar(session, upfFar) != STATUS_OK) {
-        UTLT_Warning("DL path cache update failed during FAR create (session=%d far=%u)",
-                     session->index, upfFar->farId);
-    }
+    /* DL path set: synced to upf_u once the whole message is applied
+     * (UpfN4PostDlPathSync). */
     return STATUS_OK;
 }
 
@@ -1377,11 +1375,8 @@ Status UpfN4HandleUpdateFar(UpfSession *session, UpdateFAR *updateFar) {
     UTLT_Assert(_ConvertUpdateFARTlvToRule(upfFar, updateFar) == STATUS_OK,
         return STATUS_ERROR, "Convert FAR TLV To Rule is failed");
 
-    /* NR-DC: refresh the session DL-path cache from the updated FAR */
-    if (UpfSessionUpsertDlPathFromFar(session, upfFar) != STATUS_OK) {
-        UTLT_Warning("DL path cache update failed during FAR update (session=%d far=%u)",
-                     session->index, upfFar->farId);
-    }
+    /* NR-DC: the DL path set is not edited here (upf_u owns it); the
+     * caller posts one UPF_EVENT_DL_PATH_SYNC after the whole message. */
 
     /* Send drain event AFTER the FAR is updated in shared memory, so
      * UPF-U sees the new FORW action when it processes drained packets. */
@@ -1599,11 +1594,6 @@ Status UpfN4HandleRemoveFar(UpfSession *session, uint32_t nFARID) {
     UTLT_Assert(session, return STATUS_ERROR,
                 "session not found");
 
-    if (UpfSessionRemoveDlPathByFarID(session, farID) != STATUS_OK) {
-        UTLT_Warning("DL path cache removal failed during FAR delete (session=%d far=%u)",
-                     session->index, farID);
-    }
-
     // Deregister FAR to Session
     UTLT_Assert(UpfFARDeregisterToSessionByID(session, farID) == STATUS_OK,
                 return STATUS_ERROR, 
@@ -1625,6 +1615,54 @@ Status UpfN4HandleRemoveQer(UpfSession *session, uint32_t nQERID) {
                 return STATUS_ERROR, 
                 "UpfQERDeregisterToSession failed");
     return STATUS_OK;
+}
+
+/* PFCPSMReq-Flags (IE 49) inside Update Forwarding Parameters. */
+#define PFCP_SMREQ_FLAG_DROBU 0x01
+#define PFCP_SMREQ_FLAG_SNDEM 0x02
+#define PFCP_SMREQ_FLAG_QAURR 0x04
+
+static uint8_t
+UpfN4UpdateFarSmReqFlags(const UpdateFAR *updateFar) {
+    const PFCPSMReqFlags *flags;
+
+    if (!updateFar || !updateFar->updateForwardingParameters.presence) {
+        return 0;
+    }
+    flags = &updateFar->updateForwardingParameters.pFCPSMReqFlags;
+    if (!flags->presence || flags->len < 1 || !flags->value) {
+        return 0;
+    }
+    return *((const uint8_t *)flags->value);
+}
+
+/* Post the session's DL path set, evaluated after the whole PFCP message,
+ * to upf_u. upf_u applies it at a burst boundary (it owns dl_paths) and
+ * sends End Markers for paths that disappeared and whose FAR is in
+ * sync->em_far_ids. */
+static void
+UpfN4PostDlPathSync(UpfSession *session, UpfDlPathSync *pending) {
+    UpfDlPathSync *sync;
+
+    if (!session || !pending) {
+        return;
+    }
+    UpfDlPathSyncCollect(pending, session);
+
+    sync = rte_malloc("upf_dl_sync", sizeof(*sync), 0);
+    if (!sync) {
+        UTLT_Error("DL path sync alloc failed (session=%d)", session->index);
+        return;
+    }
+    memcpy(sync, pending, sizeof(*sync));
+    UTLT_Info("DL path sync post: session=%d paths=%u em_fars=%u released=%u removed=%u",
+              session->index, sync->count, sync->em_count,
+              sync->released_count, sync->removed_count);
+    if (UpfSendEvt1(UPF_U_SERVICE_ID, UPF_EVENT_DL_PATH_SYNC,
+                    (uintptr_t)sync) < 0) {
+        UTLT_Error("DL path sync send failed (session=%d)", session->index);
+        rte_free(sync);
+    }
 }
 
 Status UpfN4HandleSessionEstablishmentRequest(UpfSession *session, PfcpXact *pfcpXact,
@@ -1727,6 +1765,10 @@ Status UpfN4HandleSessionEstablishmentRequest(UpfSession *session, PfcpXact *pfc
     if (cleanupSession) {
         UTLT_Assert(UpfSessionRemove(session) == STATUS_OK, return STATUS_ERROR,
                     "UpfSessionRemove failed after rejected establishment");
+    } else {
+        UpfDlPathSync sync;
+        UpfDlPathSyncInit(&sync, session);
+        UpfN4PostDlPathSync(session, &sync);
     }
 
     UTLT_Info("[PFCP] Session Establishment Response");
@@ -1742,6 +1784,9 @@ Status UpfN4HandleSessionModificationRequest(UpfSession *session, PfcpXact *xact
     PfcpHeader header;
     Bufblk *bufBlk = NULL;
     uint8_t cause = PFCP_CAUSE_REQUEST_ACCEPTED;
+    UpfDlPathSync dlSync;
+
+    UpfDlPathSyncInit(&dlSync, session);
 
     /* Create FAR */
     for (int i = 0; i < 4; i++) {
@@ -1796,6 +1841,23 @@ Status UpfN4HandleSessionModificationRequest(UpfSession *session, PfcpXact *xact
                 UTLT_Error("Modification: Update FAR[%d] error", i);
                 goto send_response;
             }
+            {
+                uint32_t farId = ntohl(*((uint32_t *)request->updateFAR[i].fARID.value));
+                uint8_t smReq = UpfN4UpdateFarSmReqFlags(&request->updateFAR[i]);
+                if (smReq & PFCP_SMREQ_FLAG_SNDEM) {
+                    UpfFAR *far = UpfFARFindByID(session, farId);
+                    UpfDlPathSyncAddId(dlSync.em_far_ids, &dlSync.em_count, farId);
+                    if (far && far->flags.applyAction &&
+                        (far->applyAction & 0x07) == UPDK_FAR_APPLY_ACTION_DROP &&
+                        far->flags.forwardingParameters &&
+                        far->forwardingParameters.flags.outerHeaderCreation) {
+                        UpfDlPathSyncAddId(dlSync.released_far_ids,
+                                           &dlSync.released_count, farId);
+                    }
+                    UTLT_Info("Update FAR[%u]: PFCPSMReq-Flags=0x%02x (SNDEM) applyAction=%u",
+                              farId, smReq, far ? far->applyAction : 0);
+                }
+            }
         }
     }
 
@@ -1840,6 +1902,11 @@ Status UpfN4HandleSessionModificationRequest(UpfSession *session, PfcpXact *xact
                 cause = PFCP_CAUSE_REQUEST_REJECTED;
                 UTLT_Error("[PFCP] FarId in removeFAR[%d] not presence", i);
                 goto send_response;
+            }
+            {
+                uint32_t farId = ntohl(*(uint32_t *)request->removeFAR[i].fARID.value);
+                UpfDlPathSyncAddId(dlSync.em_far_ids, &dlSync.em_count, farId);
+                UpfDlPathSyncAddId(dlSync.removed_far_ids, &dlSync.removed_count, farId);
             }
             status = UpfN4HandleRemoveFar(session, *(uint32_t*)
                                           request->removeFAR[i].fARID.value);
@@ -1886,6 +1953,11 @@ Status UpfN4HandleSessionModificationRequest(UpfSession *session, PfcpXact *xact
     }
 
 send_response:
+    /* Whatever part of the message was applied, upf_u must see the
+     * resulting DL path set (one event per message, evaluated after all
+     * IEs, so a PathSwitch that re-points both FARs moves no flow). */
+    UpfN4PostDlPathSync(session, &dlSync);
+
     /* Send Session Modification Response */
     memset(&header, 0, sizeof(PfcpHeader));
     header.type = PFCP_SESSION_MODIFICATION_RESPONSE;

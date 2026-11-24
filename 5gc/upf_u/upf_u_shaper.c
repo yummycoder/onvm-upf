@@ -700,6 +700,56 @@ drain_ue_shaper(int ue_idx, struct onvm_nf *nf, uint32_t budget) {
     return total;
 }
 
+/* Packets in the UE's shaper FIFOs that are already GTP-U encapsulated
+ * for (outer_dst_be, teid). Entries hold L2-framed packets (14-byte
+ * Ethernet, then the outer IPv4/UDP/GTP-U written by Encap). */
+uint32_t
+upf_u_shaper_count_path(int ue_idx, uint32_t outer_dst_be, uint32_t teid) {
+    struct ue_shaper *ue;
+    uint32_t count = 0;
+
+    if (ue_idx < 0 || ue_idx >= MAX_UE)
+        return 0;
+
+    ue = &g_ue_shaper[ue_idx];
+    rte_spinlock_lock(&ue->lock);
+    if (ue->queued_pkts == 0) {
+        rte_spinlock_unlock(&ue->lock);
+        return 0;
+    }
+    for (int flow_idx = 0; flow_idx < SHAPER_MAX_FLOWS_PER_UE; flow_idx++) {
+        const struct shaper_flow *flow = &ue->flows[flow_idx];
+
+        if (!flow->in_use || flow->queued_pkts == 0)
+            continue;
+        for (const struct shaper_entry *entry = flow->head; entry != NULL;
+             entry = entry->next) {
+            const uint8_t *data;
+            const struct rte_ipv4_hdr *ip;
+            uint32_t ihl;
+            uint32_t pkt_teid;
+
+            if (entry->pkt == NULL ||
+                rte_pktmbuf_data_len(entry->pkt) <
+                    sizeof(struct rte_ether_hdr) + 20 + 8 + 8)
+                continue;
+            data = rte_pktmbuf_mtod(entry->pkt, const uint8_t *);
+            ip = (const struct rte_ipv4_hdr *)(data + sizeof(struct rte_ether_hdr));
+            ihl = (uint32_t)(ip->version_ihl & 0x0f) * 4U;
+            if (ip->dst_addr != outer_dst_be ||
+                rte_pktmbuf_data_len(entry->pkt) <
+                    sizeof(struct rte_ether_hdr) + ihl + 8 + 8)
+                continue;
+            memcpy(&pkt_teid, data + sizeof(struct rte_ether_hdr) + ihl + 8 + 4,
+                   sizeof(pkt_teid));
+            if (rte_be_to_cpu_32(pkt_teid) == teid)
+                count++;
+        }
+    }
+    rte_spinlock_unlock(&ue->lock);
+    return count;
+}
+
 uint32_t
 upf_u_shaper_drain(struct onvm_nf *nf) {
     uint64_t tried_ue_bitmap[SHAPER_UE_BITMAP_WORDS] = {0};
