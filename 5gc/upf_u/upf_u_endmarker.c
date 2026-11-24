@@ -39,6 +39,8 @@
 
 #define EM_PENDING_MAX 32
 #define EM_POOL_NAME   "MProc_pktmbuf_pool"
+#define EM_ARP_MAX_WAIT_MS   200   /* give up on an unresolved gNB peer */
+#define EM_ARP_RETRY_MS       20   /* re-send ARP while waiting */
 
 typedef struct {
     bool            in_use;
@@ -47,6 +49,9 @@ typedef struct {
     uint32_t        ue_key;          /* session->ueIpv4.addr4.s_addr */
     UpfDlPathEntry  path;
     uint64_t        start_tsc;
+    uint64_t        arp_start_tsc;   /* 0 = no neighbour miss yet */
+    uint64_t        arp_last_tsc;
+    uint32_t        arp_requests;
 } em_pending_t;
 
 static em_pending_t g_em_pending[EM_PENDING_MAX];
@@ -130,6 +135,9 @@ em_schedule(const UpfSession *session, const UpfDlPathEntry *path,
         p->ue_key = session->ueIpv4.addr4.s_addr;
         p->path = *path;
         p->start_tsc = rte_get_tsc_cycles();
+        p->arp_start_tsc = 0;
+        p->arp_last_tsc = 0;
+        p->arp_requests = 0;
         g_em_pending_count++;
         upf_u_em_poll(nf);
         return;
@@ -156,6 +164,7 @@ upf_u_em_poll(struct onvm_nf *nf) {
         bool timeout;
         int rc;
         char ipbuf[INET_ADDRSTRLEN];
+        char ipbuf2[INET_ADDRSTRLEN];
 
         if (!p->in_use) {
             continue;
@@ -181,6 +190,47 @@ upf_u_em_poll(struct onvm_nf *nf) {
             continue;
         }
 
+        /* gNB peer without an L2 neighbour (e.g. no DL data since the
+         * UPF started): resolve it the way data packets do and keep the
+         * End Marker pending. No data can have been sent to an unresolved
+         * peer (it would have been dropped), so waiting reorders nothing. */
+        {
+            uint32_t peer_be = p->path.outer_ip.s_addr;
+            bool to_n3iwf = upf_u_n3iwf_peer_matches(
+                g_n3iwf_enabled, g_n3iwf_n3_ip_be, peer_be);
+            uint32_t next_hop_be = g_nat_enabled ? g_an_peer_n3_ip_be : peer_be;
+
+            if (!to_n3iwf && !upf_arp_neigh_reachable(g_n3_port, next_hop_be)) {
+                uint64_t now = rte_get_tsc_cycles();
+
+                if (p->arp_start_tsc == 0) {
+                    p->arp_start_tsc = now;
+                    printf("UPF-U INFO end-marker waiting for ARP: session=%d teid=%u peer=%s next_hop=%s\n",
+                           p->sess_index, p->path.teid,
+                           ip_str(peer_be, ipbuf), ip_str(next_hop_be, ipbuf2));
+                    fflush(stdout);
+                }
+                if ((now - p->arp_start_tsc) * 1000 < hz * EM_ARP_MAX_WAIT_MS) {
+                    if (p->arp_requests == 0 ||
+                        (now - p->arp_last_tsc) * 1000 >= hz * EM_ARP_RETRY_MS) {
+                        (void)upf_arp_resolve(g_n3_port, g_n3_ip_be,
+                                              next_hop_be, nf);
+                        p->arp_last_tsc = now;
+                        p->arp_requests++;
+                    }
+                    continue;
+                }
+                g_em_failed++;
+                printf("UPF-U WARN end-marker dropped: no ARP reply within %d ms: session=%d teid=%u peer=%s arp_requests=%u failed=%" PRIu64 "\n",
+                       EM_ARP_MAX_WAIT_MS, p->sess_index, p->path.teid,
+                       ip_str(peer_be, ipbuf), p->arp_requests, g_em_failed);
+                fflush(stdout);
+                p->in_use = false;
+                g_em_pending_count--;
+                continue;
+            }
+        }
+
         rc = em_send(p, nf);
         if (rc >= 0) {
             g_em_sent++;
@@ -189,13 +239,13 @@ upf_u_em_poll(struct onvm_nf *nf) {
             }
             printf("UPF-U INFO end-marker sent: session=%d seid=%" PRIu64
                    " far_id=%u teid=%u(0x%08x) peer=%s via=%s wait_us=%" PRIu64
-                   "%s queued_shaper=%u queued_buff=%u total=%" PRIu64 "\n",
+                   "%s queued_shaper=%u queued_buff=%u arp_requests=%u total=%" PRIu64 "\n",
                    p->sess_index, p->upf_seid, p->path.far_id, p->path.teid,
                    p->path.teid, ip_str(p->path.outer_ip.s_addr, ipbuf),
                    rc == 1 ? "n3iwf-up" : "n3-port",
                    waited * 1000000 / hz,
                    (timeout && (in_shaper || in_buff)) ? " TIMEOUT(sent anyway)" : "",
-                   in_shaper, in_buff, g_em_sent);
+                   in_shaper, in_buff, p->arp_requests, g_em_sent);
         } else {
             g_em_failed++;
             printf("UPF-U WARN end-marker NOT sent (%s): session=%d teid=%u peer=%s failed=%" PRIu64 "\n",

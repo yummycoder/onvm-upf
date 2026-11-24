@@ -53,6 +53,13 @@ handle_arp_packet(struct rte_mbuf *pkt,
                   struct onvm_nf_local_ctx *ctx);
 
 int
+upf_arp_neigh_reachable(uint16_t out_port, uint32_t next_hop_ip_be);
+
+int
+upf_arp_resolve(uint16_t out_port, uint32_t local_ip_be,
+                uint32_t next_hop_ip_be, struct onvm_nf *nf);
+
+int
 attach_l2_or_arp(struct rte_mbuf *pkt,
                  uint16_t out_port,
                  uint32_t local_ip_be,

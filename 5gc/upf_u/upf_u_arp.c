@@ -399,6 +399,22 @@ handle_arp_packet(struct rte_mbuf *pkt,
     }
 }
 
+/* True if a packet to next_hop_ip_be on out_port would get an L2 header
+ * from attach_l2_or_arp() (same condition, no ARP sent). */
+int
+upf_arp_neigh_reachable(uint16_t out_port, uint32_t next_hop_ip_be) {
+    struct neigh_entry *ne = neigh_lookup(out_port, next_hop_ip_be);
+    return ne != NULL && ne->state == NEIGH_REACHABLE;
+}
+
+/* Start/refresh resolution exactly as a data packet would (ARP request,
+ * neighbour entry INCOMPLETE), without needing a packet. */
+int
+upf_arp_resolve(uint16_t out_port, uint32_t local_ip_be,
+                uint32_t next_hop_ip_be, struct onvm_nf *nf) {
+    return send_arp_request(out_port, local_ip_be, next_hop_ip_be, nf);
+}
+
 /* Attach L2 header or send ARP request if next-hop MAC unknown */
 int
 attach_l2_or_arp(struct rte_mbuf *pkt,
