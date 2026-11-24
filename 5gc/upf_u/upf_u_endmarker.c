@@ -227,8 +227,15 @@ upf_u_dl_path_sync(UpfDlPathSync *sync, struct onvm_nf *nf) {
         return;
     }
 
+    UpfDlPathSet before = session->dl_paths;
     n_removed = UpfDlPathApplySync(&session->dl_paths, sync, removed,
                                    MAX_DL_PATHS);
+    if (n_removed == 0 && before.count == session->dl_paths.count &&
+        memcmp(before.entries, session->dl_paths.entries,
+               sizeof(before.entries)) == 0) {
+        rte_free(sync);   /* nothing changed: stay quiet */
+        return;
+    }
 
     for (uint8_t i = 0; i < session->dl_paths.count; i++) {
         const UpfDlPathEntry *e = &session->dl_paths.entries[i];
