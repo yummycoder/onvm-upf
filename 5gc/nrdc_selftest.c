@@ -277,6 +277,82 @@ static int roleswap_v2_tests(void) {
     return 0;
 }
 
+/* ---- MN handover buffering (feat/mnho-upf-buffer) ----------------------- */
+static int mnho_buffer_tests(void) {
+    UpfSession s;
+    UpfDlPathSync sync;
+    UpfDlPathRemoved rm[MAX_DL_PATHS];
+    UpfFAR prim, copy, *eff;
+    uint32_t map0[8], map[8];
+    bool on_primary;
+    uint8_t n;
+    const uint32_t P = 1, D = 2;
+    const uint32_t SRC_TEID = 100, N3IWF_TEID = 200, TGT_TEID = 300;
+
+    memset(&s, 0, sizeof(s));
+    s.index = 9;
+    s.upfSeid = 99;
+    UpfDlPathSyncInit(&sync, &s);
+    sync.desired[0] = mk_path(P, "192.168.6.2", SRC_TEID);
+    sync.desired[1] = mk_path(D, "192.168.6.1", N3IWF_TEID);
+    sync.count = 2;
+    UpfDlPathApplySync(&s.dl_paths, &sync, rm, MAX_DL_PATHS);
+    leg_map(&s.dl_paths, map0);
+
+    /* 1. FAR P -> BUFF (OHC kept): still a DL path candidate, set unchanged */
+    fill_dl_far(&prim, P, "192.168.6.2", SRC_TEID);
+    prim.applyAction = UPDK_FAR_APPLY_ACTION_BUFF;
+    CHECK(UpfFarIsDlAccessCandidate(&prim), "buff: BUFF FAR not a DL candidate");
+    UpfDlPathSyncInit(&sync, &s);
+    sync.desired[0] = mk_path(P, "192.168.6.2", SRC_TEID);
+    sync.desired[1] = mk_path(D, "192.168.6.1", N3IWF_TEID);
+    sync.count = 2;
+    n = UpfDlPathApplySync(&s.dl_paths, &sync, rm, MAX_DL_PATHS);
+    CHECK(n == 0 && s.dl_paths.count == 2, "buff: removed=%u count=%u", n, s.dl_paths.count);
+    leg_map(&s.dl_paths, map);
+    CHECK(memcmp(map, map0, sizeof(map)) == 0, "buff: a flow changed leg");
+
+    /* 2. selection: own path -> BUFF base FAR; SN path -> FORW copy */
+    for (uint32_t h = 0; h < 8; h++) {
+        eff = UpfSessionSelectDlFarByHashEx(&s, &prim, h, &copy, &on_primary);
+        if (map0[h] == SRC_TEID) {
+            CHECK(eff == &prim && on_primary &&
+                  (eff->applyAction & 0x07) == UPDK_FAR_APPLY_ACTION_BUFF,
+                  "buff: h=%u MN flow not buffered", h);
+        } else {
+            CHECK(eff == &copy && !on_primary &&
+                  (eff->applyAction & 0x07) == UPDK_FAR_APPLY_ACTION_FORW &&
+                  eff->forwardingParameters.outerHeaderCreation.teid == N3IWF_TEID,
+                  "buff: h=%u SN flow not forwarded on the N3IWF", h);
+        }
+    }
+    printf("SELFTEST buff: BUFF keeps the MN path, SN flows keep forwarding\n");
+
+    /* 3. PathSwitch: FAR P FORW to the target -> same slot, source path gone,
+     *    no End Marker (sent at BUFF time) */
+    UpfDlPathSyncInit(&sync, &s);
+    sync.desired[0] = mk_path(P, "192.168.6.4", TGT_TEID);
+    sync.desired[1] = mk_path(D, "192.168.6.1", N3IWF_TEID);
+    sync.count = 2;
+    sync.drain = 1;
+    n = UpfDlPathApplySync(&s.dl_paths, &sync, rm, MAX_DL_PATHS);
+    CHECK(n == 1 && rm[0].path.teid == SRC_TEID && !rm[0].send_end_marker,
+          "switch: removed=%u", n);
+    CHECK(find_teid(&s.dl_paths, TGT_TEID) && find_teid(&s.dl_paths, TGT_TEID)->slot == 0,
+          "switch: target not in slot 0");
+    leg_map(&s.dl_paths, map);
+    for (uint32_t h = 0; h < 8; h++) {
+        CHECK(map[h] == (map0[h] == SRC_TEID ? TGT_TEID : N3IWF_TEID), "switch: h=%u", h);
+    }
+    fill_dl_far(&prim, P, "192.168.6.4", TGT_TEID);
+    for (uint32_t h = 0; h < 8; h++) {
+        eff = UpfSessionSelectDlFarByHashEx(&s, &prim, h, &copy, &on_primary);
+        CHECK(on_primary == (map[h] == TGT_TEID), "switch: on_primary h=%u", h);
+    }
+    printf("SELFTEST buff: PathSwitch puts the target in the MN slot, flows map 1:1\n");
+    return 0;
+}
+
 int main(void) {
     UpfSession session;
     UpfFAR master_far;
@@ -399,6 +475,10 @@ int main(void) {
         return 1;
     }
 
+    if (mnho_buffer_tests() != 0) {
+        printf("SELFTEST: FAIL (mnho buffer)\n");
+        return 1;
+    }
     if (roleswap_v2_tests() != 0) {
         return 1;
     }
