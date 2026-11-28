@@ -1380,11 +1380,9 @@ Status UpfN4HandleUpdateFar(UpfSession *session, UpdateFAR *updateFar) {
 
     /* Send drain event AFTER the FAR is updated in shared memory, so
      * UPF-U sees the new FORW action when it processes drained packets. */
-    if ((oldAction & PFCP_FAR_APPLY_ACTION_BUFF) &&
-        (upfFar->applyAction & PFCP_FAR_APPLY_ACTION_FORW)) {
-         UpfSendEvt1(UPF_U_SERVICE_ID, UPF_EVENT_CLEAR_AND_DRAIN,
-                     (uintptr_t)session->index);
-    }
+    /* Leaving BUFF: the caller sets dlSync.drain, so upf_u drains the
+     * session ring after it has applied this message's DL path set (the
+     * drained packets are encapsulated for the new path). */
 
 #if HANDLE_BUFFER
     // Buffered packet handle
@@ -1655,9 +1653,10 @@ UpfN4PostDlPathSync(UpfSession *session, UpfDlPathSync *pending) {
         return;
     }
     memcpy(sync, pending, sizeof(*sync));
-    UTLT_Info("DL path sync post: session=%d paths=%u em_fars=%u released=%u removed=%u",
+    UTLT_Info("DL path sync post: session=%d paths=%u em_fars=%u released=%u removed=%u buff_em=%u drain=%u",
               session->index, sync->count, sync->em_count,
-              sync->released_count, sync->removed_count);
+              sync->released_count, sync->removed_count,
+              sync->buff_em_count, sync->drain);
     if (UpfSendEvt1(UPF_U_SERVICE_ID, UPF_EVENT_DL_PATH_SYNC,
                     (uintptr_t)sync) < 0) {
         UTLT_Error("DL path sync send failed (session=%d)", session->index);
@@ -1835,6 +1834,14 @@ Status UpfN4HandleSessionModificationRequest(UpfSession *session, PfcpXact *xact
                 UTLT_Error("[PFCP] FarId in updateFAR not presence");
                 goto send_response;
             }
+            uint8_t preAction = 0;
+            {
+                uint32_t farId = ntohl(*((uint32_t *)request->updateFAR[i].fARID.value));
+                UpfFAR *far = UpfFARFindByID(session, farId);
+                if (far) {
+                    preAction = far->applyAction;
+                }
+            }
             status = UpfN4HandleUpdateFar(session, &request->updateFAR[i]);
             if (status != STATUS_OK) {
                 cause = PFCP_CAUSE_REQUEST_REJECTED;
@@ -1844,6 +1851,19 @@ Status UpfN4HandleSessionModificationRequest(UpfSession *session, PfcpXact *xact
             {
                 uint32_t farId = ntohl(*((uint32_t *)request->updateFAR[i].fARID.value));
                 uint8_t smReq = UpfN4UpdateFarSmReqFlags(&request->updateFAR[i]);
+                UpfFAR *uf = UpfFARFindByID(session, farId);
+                uint8_t postAction = uf ? uf->applyAction : 0;
+                if ((preAction & 0x07) == UPDK_FAR_APPLY_ACTION_BUFF &&
+                    (postAction & 0x07) != UPDK_FAR_APPLY_ACTION_BUFF) {
+                    dlSync.drain = 1;
+                    UTLT_Info("Update FAR[%u]: BUFF -> applyAction=%u, drain after the DL path sync",
+                              farId, postAction);
+                }
+                if ((smReq & PFCP_SMREQ_FLAG_SNDEM) &&
+                    (postAction & 0x07) == UPDK_FAR_APPLY_ACTION_BUFF) {
+                    UpfDlPathSyncAddId(dlSync.buff_em_far_ids,
+                                       &dlSync.buff_em_count, farId);
+                }
                 if (smReq & PFCP_SMREQ_FLAG_SNDEM) {
                     UpfFAR *far = UpfFARFindByID(session, farId);
                     UpfDlPathSyncAddId(dlSync.em_far_ids, &dlSync.em_count, farId);

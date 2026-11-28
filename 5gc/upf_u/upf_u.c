@@ -66,8 +66,7 @@
 #define NF_TAG "upf_u"
 
 /* Used for buffering */
-#define INLINE_DRAIN_BATCH       8    /* pkts drained per INLINE (FORW)  */
-#define DRAIN_CHUNK             128   /* max pkts dequeued per drain call */
+#define DRAIN_CHUNK             128   /* max pkts re-run per TX batch */
 
 uint64_t seid = 0;
 uint16_t pdrId = 0;
@@ -558,45 +557,22 @@ HandlePacketWithFar(struct rte_mbuf *pkt, UPDK_FAR *far, UPDK_QER *qer,
     return buff;
 }
 
-/* Per-session drain helper
- * Dequeue up to max_pkts from session ring, set meta OUT, and TX.
- * Returns the number of packets actually transmitted. */
-static uint32_t
-drain_session_batch(int sess_idx, uint32_t max_pkts, struct onvm_nf *nf) {
-    UpfSessBuf *sb = &g_sess_buf[sess_idx];
-    if (!sb->ring_created || !sb->ring)
-        return 0;
+/* MN handover buffering (feat/mnho-upf-buffer): see buff_drain_poll. */
+static int      g_buff_draining;          /* 1 while a drained packet is re-run */
+static uint32_t g_buff_drain_pending;     /* sessions with drain_req set     */
+static uint64_t g_buff_drain_Bps;         /* drain pacing, 0 = unlimited     */
+static uint64_t g_buff_tokens;            /* bytes, token bucket             */
+static uint64_t g_buff_last_tsc;
+#define BUFF_DRAIN_BURST_BYTES  (256u * 1024u)
 
-    struct onvm_configuration *onvm_config = onvm_nflib_get_onvm_config();
-    struct rte_mbuf *drain_buf[DRAIN_CHUNK];
-    uint32_t total = 0;
-
-    while (total < max_pkts) {
-        uint32_t want = max_pkts - total;
-        if (want > DRAIN_CHUNK) want = DRAIN_CHUNK;
-        uint32_t n = rte_ring_sc_dequeue_burst(sb->ring,
-                        (void **)drain_buf, want, NULL);
-        if (n == 0) break;
-
-        /* Restore the route stored in packet metadata before buffering. */
-        for (uint32_t j = 0; j < n; j++) {
-            struct onvm_pkt_meta *m =
-                onvm_get_pkt_meta(drain_buf[j],
-                                  onvm_config->dynfield_offset);
-            bool use_n3iwf = g_n3iwf_enabled &&
-                             m->destination == g_n3iwf_service_id;
-            upf_u_n3iwf_set_route(m, use_n3iwf, g_n3iwf_service_id,
-                                  g_n3_port);
-        }
-
-        onvm_pkt_process_tx_batch(nf->nf_tx_mgr, drain_buf,
-                                  onvm_config->dynfield_offset, n, nf);
-        onvm_pkt_flush_all_nfs(nf->nf_tx_mgr, nf);
-        total += n;
-    }
-    if (rte_ring_count(sb->ring) == 0)
-        sb->touched = 0;
-    return total;
+static void buff_wall_clock(char *ts, size_t cap) {
+    struct timespec rt;
+    struct tm tm;
+    char hms[16];
+    clock_gettime(CLOCK_REALTIME, &rt);
+    gmtime_r(&rt.tv_sec, &tm);
+    strftime(hms, sizeof(hms), "%H:%M:%S", &tm);
+    snprintf(ts, cap, "%s.%06ldZ", hms, rt.tv_nsec / 1000);
 }
 
 /* --- NR-DC: 4-tuple hash for per-flow DL ECMP --- */
@@ -779,6 +755,7 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
          * below reads the selected FAR's outerHeaderCreation, and
          * attach_l2_or_arp resolves the matching next-hop MAC by ARP. ── */
         UpfFAR dl_far_copy;
+        bool on_primary = true;   /* packet stays on the PDR FAR's own path */
         if (DcEnabled) {
             UpfSession *dc_session =
                 UpfSessionFindByUeIP(rte_cpu_to_be_32(iph->dst_addr));
@@ -787,8 +764,9 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
                     rte_pktmbuf_mtod(pkt, struct rte_ipv4_hdr *);
                 uint32_t path_hash =
                     dc_hash_four_tuple(inner_iph, pkt->data_len);
-                far = UpfSessionSelectDlFarByHash(dc_session, far,
-                                                  path_hash, &dl_far_copy);
+                far = UpfSessionSelectDlFarByHashEx(dc_session, far,
+                                                    path_hash, &dl_far_copy,
+                                                    &on_primary);
                 if (far->flags.forwardingParameters &&
                     far->forwardingParameters.flags.outerHeaderCreation) {
                     UTLT_Trace("DC final path: %s teid=%u",
@@ -820,6 +798,61 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
         UpfSessBuf *sb = &g_sess_buf[sess_idx];
         if (!sb->ring_created || !sb->ring) {
             dl_drop_count(DL_DROP_NO_SESS_RING);
+            meta->action = ONVM_NF_ACTION_DROP;
+            goto dl_nocp;
+        }
+
+        /* MN handover buffering. While the PDR FAR is BUFF, the flows of
+         * its own path are held as inner IP packets (no outer header yet);
+         * flows on other DL paths (the SN leg) keep forwarding. After the
+         * FAR leaves BUFF the ring keeps taking this path's packets until
+         * it is empty, so each flow stays in order. The drain re-runs the
+         * packets through this handler: they get the then-current FAR. */
+        if (!g_buff_draining && on_primary &&
+            (far_action == UPDK_FAR_APPLY_ACTION_BUFF || sb->is_buffering ||
+             sb->drain_req)) {
+            if (far_action == UPDK_FAR_APPLY_ACTION_BUFF && !sb->is_buffering) {
+                char ts[40];
+                sb->is_buffering = 1;
+                sb->peak = 0;
+                sb->enq_total = 0;
+                sb->start_tsc = rte_get_tsc_cycles();
+                buff_wall_clock(ts, sizeof(ts));
+                printf("UPF-U INFO buffering started at %s: session=%d far_id=%u\n",
+                       ts, sess_idx, far->farId);
+                fflush(stdout);
+            }
+            if (rte_mempool_avail_count(pkt->pool) < SESS_BUF_POOL_RESERVE) {
+                dl_drop_count(DL_DROP_BUFF_FULL);
+                meta->action = ONVM_NF_ACTION_DROP;
+                goto dl_nocp;
+            }
+            /* The ring keeps a reference; the framework's DROP frees the
+             * other one. */
+            rte_mbuf_refcnt_update(pkt, 1);
+            if (rte_ring_sp_enqueue(sb->ring, pkt) != 0) {
+                rte_mbuf_refcnt_update(pkt, -1);
+                dl_drop_count(DL_DROP_BUFF_FULL);
+                meta->action = ONVM_NF_ACTION_DROP;
+                goto dl_nocp;
+            }
+            sb->touched = 1;
+            sb->enq_total++;
+            {
+                uint32_t depth = rte_ring_count(sb->ring);
+                if (depth > sb->peak)
+                    sb->peak = depth;
+            }
+            meta->action = ONVM_NF_ACTION_DROP;
+            goto dl_nocp;
+        }
+        if (far_action == UPDK_FAR_APPLY_ACTION_BUFF) {
+            /* Only while draining: the FAR went back to BUFF. Hold it. */
+            rte_mbuf_refcnt_update(pkt, 1);
+            if (rte_ring_sp_enqueue(sb->ring, pkt) != 0) {
+                rte_mbuf_refcnt_update(pkt, -1);
+                dl_drop_count(DL_DROP_BUFF_FULL);
+            }
             meta->action = ONVM_NF_ACTION_DROP;
             goto dl_nocp;
         }
@@ -863,26 +896,6 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
         }
         upf_u_n3iwf_set_route(meta, use_n3iwf, g_n3iwf_service_id,
                               g_n3_port);
-
-        if (far_action == UPDK_FAR_APPLY_ACTION_BUFF) {
-            /* Buffer-only: prepare packet for later TX, enqueue, then DROP */
-            sb->is_buffering = 1;
-
-            /* Enqueue into session ring.
-             * Bump refcnt so the framework's rte_pktmbuf_free (DROP below)
-             * only decrements 2→1 — the ring holds the other reference. */
-            rte_mbuf_refcnt_update(pkt, 1);
-            if (rte_ring_sp_enqueue(sb->ring, pkt) != 0) {
-                rte_mbuf_refcnt_update(pkt, -1);
-                dl_drop_count(DL_DROP_BUFF_FULL);
-                meta->action = ONVM_NF_ACTION_DROP;
-                goto dl_nocp;
-            }
-
-            sb->touched = 1;
-            meta->action = ONVM_NF_ACTION_DROP;
-            goto dl_nocp;
-        }
 
         /* QoS shaping — FORW only, after GTP-U/L2 TX prep is complete.
          * Over-token packets wait in bounded per-flow FIFOs; only red,
@@ -959,12 +972,7 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
             }
         }
 
-        /* Non-BUFF (typically FORW): drain any previously queued packets,
-         * then forward the current packet immediately (no enqueue). */
-        sb->is_buffering = 0;
-        if (sb->touched)
-            drain_session_batch(sess_idx, INLINE_DRAIN_BATCH, nf);
-
+        (void)nf;
         upf_u_n3iwf_set_route(meta, use_n3iwf, g_n3iwf_service_id,
                               g_n3_port);
 
@@ -1108,11 +1116,8 @@ msg_handler(void *msg_data, struct onvm_nf_local_ctx *nf_local_ctx) {
     if (e && (uint32_t)e->type == UPF_EVENT_CLEAR_AND_DRAIN) {
         struct onvm_nf *nf = nf_local_ctx->nf;
         int sess_idx = (int)(uintptr_t)e->arg0;
-        if (sess_idx >= 0 && sess_idx < SESS_BUF_MAX_USERS) {
-            g_sess_buf[sess_idx].is_buffering = 0;
-            uint32_t n = drain_session_batch(sess_idx, UINT32_MAX, nf);
-            UTLT_Debug("EVENT drain: sess %d, sent %u pkts\n", sess_idx, n);
-        }
+        (void)nf;
+        upf_u_buff_request_drain(sess_idx);
         rte_free(e);
         return;
     }
@@ -1172,6 +1177,117 @@ upf_u_dl_diag_poll(struct onvm_nf *nf) {
     g_dl_drop_first_tsc = 0;
 }
 
+void
+upf_u_buff_request_drain(int sess_idx) {
+    char ts[40];
+    UpfSessBuf *sb;
+
+    if (!g_sess_buf || sess_idx < 0 || sess_idx >= SESS_BUF_MAX_USERS)
+        return;
+    sb = &g_sess_buf[sess_idx];
+    sb->is_buffering = 0;
+    if (!sb->ring_created || !sb->ring)
+        return;
+    buff_wall_clock(ts, sizeof(ts));
+    printf("UPF-U INFO buffering stopped at %s: session=%d queued=%u buffered=%" PRIu64
+           " peak=%u held_ms=%.1f, draining%s\n",
+           ts, sess_idx, rte_ring_count(sb->ring), sb->enq_total, sb->peak,
+           sb->start_tsc ? (double)(rte_get_tsc_cycles() - sb->start_tsc) * 1000.0 /
+                               (double)rte_get_timer_hz() : 0.0,
+           g_buff_drain_Bps ? " (paced)" : "");
+    fflush(stdout);
+    if (!sb->drain_req) {
+        sb->drain_req = 1;
+        g_buff_drain_pending++;
+    }
+    g_buff_last_tsc = rte_get_tsc_cycles();
+    g_buff_tokens = BUFF_DRAIN_BURST_BYTES;
+}
+
+/* Re-run up to *budget bytes of the session ring through packet_handler
+ * (it encapsulates for the current FAR / DL path) and hand them to the
+ * same exit as live packets. Returns true when the ring is empty. */
+static bool
+buff_drain_session(int sess_idx, struct onvm_nf_local_ctx *ctx, uint64_t *budget) {
+    UpfSessBuf *sb = &g_sess_buf[sess_idx];
+    struct onvm_nf *nf = ctx->nf;
+    struct onvm_configuration *cfg = onvm_nflib_get_onvm_config();
+    struct rte_mbuf *out[DRAIN_CHUNK];
+
+    for (;;) {
+        uint32_t n = 0;
+        while (n < DRAIN_CHUNK && (!g_buff_drain_Bps || *budget > 0)) {
+            struct rte_mbuf *m;
+            struct rte_ether_hdr *eh;
+            uint32_t len;
+
+            if (rte_ring_sc_dequeue(sb->ring, (void **)&m) != 0)
+                break;
+            len = m->pkt_len;
+            eh = (struct rte_ether_hdr *)rte_pktmbuf_prepend(m, sizeof(*eh));
+            if (!eh) {
+                rte_pktmbuf_free(m);
+                continue;
+            }
+            memset(eh, 0, sizeof(*eh));
+            eh->ether_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
+            g_buff_draining = 1;
+            packet_handler(m, onvm_get_pkt_meta(m, cfg->dynfield_offset), ctx);
+            g_buff_draining = 0;
+            out[n++] = m;
+            if (g_buff_drain_Bps)
+                *budget = *budget > len ? *budget - len : 0;
+        }
+        if (n == 0)
+            break;
+        onvm_pkt_process_tx_batch(nf->nf_tx_mgr, out, cfg->dynfield_offset, n, nf);
+        onvm_pkt_flush_all_nfs(nf->nf_tx_mgr, nf);
+        if (n < DRAIN_CHUNK)
+            break;
+    }
+    return rte_ring_count(sb->ring) == 0;
+}
+
+/* At a burst boundary: drain the rings of sessions whose FAR left BUFF. */
+static void
+buff_drain_poll(struct onvm_nf_local_ctx *ctx) {
+    uint64_t now, budget = 0;
+
+    if (g_buff_drain_pending == 0 || !g_sess_buf)
+        return;
+    now = rte_get_tsc_cycles();
+    if (g_buff_drain_Bps) {
+        g_buff_tokens += (now - g_buff_last_tsc) * g_buff_drain_Bps / rte_get_timer_hz();
+        if (g_buff_tokens > BUFF_DRAIN_BURST_BYTES)
+            g_buff_tokens = BUFF_DRAIN_BURST_BYTES;
+        budget = g_buff_tokens;
+    }
+    g_buff_last_tsc = now;
+    for (int i = 0; i < SESS_BUF_MAX_USERS && g_buff_drain_pending; i++) {
+        UpfSessBuf *sb = &g_sess_buf[i];
+        char ts[40];
+
+        if (!sb->drain_req)
+            continue;
+        if (!sb->ring_created || !sb->ring ||
+            buff_drain_session(i, ctx, &budget)) {
+            sb->drain_req = 0;
+            sb->touched = 0;
+            g_buff_drain_pending--;
+            buff_wall_clock(ts, sizeof(ts));
+            printf("UPF-U INFO buffering drained at %s: session=%d buffered=%" PRIu64
+                   " peak=%u total_ms=%.1f\n",
+                   ts, i, sb->enq_total, sb->peak,
+                   sb->start_tsc ? (double)(rte_get_tsc_cycles() - sb->start_tsc) * 1000.0 /
+                                       (double)rte_get_timer_hz() : 0.0);
+            fflush(stdout);
+            sb->start_tsc = 0;
+        }
+    }
+    if (g_buff_drain_Bps)
+        g_buff_tokens = budget;
+}
+
 static int
 callback_handler(struct onvm_nf_local_ctx *nf_local_ctx) {
     struct onvm_nf *nf;
@@ -1184,6 +1300,7 @@ callback_handler(struct onvm_nf_local_ctx *nf_local_ctx) {
     if (unlikely(!last_p)) last_p = rte_get_tsc_cycles();
     cur_p = rte_get_tsc_cycles();
 
+    buff_drain_poll(nf_local_ctx);
     upf_u_shaper_drain(nf);
     /* After the shaper drain: an End Marker leaves only once the data
      * already encapsulated for its path has been handed to the same exit. */
@@ -1224,6 +1341,15 @@ main(int argc, char *argv[]) {
         } else {
             rte_exit(EXIT_FAILURE, "Failed ONVM init\n");
         }
+    }
+
+    {
+        const char *v = getenv("UPF_U_BUFF_DRAIN_MBPS");
+        if (v && atoi(v) > 0)
+            g_buff_drain_Bps = (uint64_t)atoi(v) * 1000000ull / 8;
+        printf("UPF-U INFO buffering: drain %s%s\n",
+               g_buff_drain_Bps ? "paced at UPF_U_BUFF_DRAIN_MBPS=" : "unpaced",
+               g_buff_drain_Bps ? v : "");
     }
 
     /* Initialize dynamic field offset */

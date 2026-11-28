@@ -58,6 +58,10 @@ int UpfSessBufRingCreate(int sess_index) {
     sb->ring_created = 1;
     sb->touched = 0;
     sb->is_buffering = 0;
+    sb->drain_req = 0;
+    sb->peak = 0;
+    sb->enq_total = 0;
+    sb->start_tsc = 0;
     return 0;
 }
 
@@ -77,4 +81,5 @@ void UpfSessBufRingDestroy(int sess_index) {
     sb->ring_created = 0;
     sb->touched = 0;
     sb->is_buffering = 0;
+    sb->drain_req = 0;
 }

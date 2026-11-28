@@ -10,10 +10,12 @@
  *    has been processed and flushed, so when the sync is applied no packet
  *    for the old path is half-processed.
  *  - Packets already encapsulated for the old path can still wait in the
- *    UE shaper FIFOs or in the session BUFF ring. The End Marker waits
- *    until the shaper holds none for that (ip,teid) and the BUFF ring is
- *    empty, at most UPF_U_EM_MAX_WAIT_MS, and is then pushed through the
- *    same exit (process_tx_batch -> to_tx_buf/nf_buf) as the data.
+ *    UE shaper FIFOs. The End Marker waits until the shaper holds none for
+ *    that (ip,teid), at most UPF_U_EM_MAX_WAIT_MS, and is then pushed
+ *    through the same exit (process_tx_batch -> to_tx_buf/nf_buf) as the
+ *    data. The session BUFF ring holds inner packets that are encapsulated
+ *    only when drained (for the then-current path), so it never delays an
+ *    End Marker.
  */
 
 #include "upf_u_endmarker.h"
@@ -187,7 +189,7 @@ upf_u_em_poll(struct onvm_nf *nf) {
         }
         waited = rte_get_tsc_cycles() - p->start_tsc;
         timeout = waited * 1000 >= hz * UPF_U_EM_MAX_WAIT_MS;
-        if ((in_shaper || in_buff) && !timeout) {
+        if (in_shaper && !timeout) {
             continue;
         }
 
@@ -235,7 +237,7 @@ upf_u_em_poll(struct onvm_nf *nf) {
         rc = em_send(p, nf);
         if (rc >= 0) {
             g_em_sent++;
-            if (timeout && (in_shaper || in_buff)) {
+            if (timeout && in_shaper) {
                 g_em_sent_timeout++;
             }
             printf("UPF-U INFO end-marker sent: session=%d seid=%" PRIu64
@@ -245,7 +247,7 @@ upf_u_em_poll(struct onvm_nf *nf) {
                    p->path.teid, ip_str(p->path.outer_ip.s_addr, ipbuf),
                    rc == 1 ? "n3iwf-up" : "n3-port",
                    waited * 1000000 / hz,
-                   (timeout && (in_shaper || in_buff)) ? " TIMEOUT(sent anyway)" : "",
+                   (timeout && in_shaper) ? " TIMEOUT(sent anyway)" : "",
                    in_shaper, in_buff, p->arp_requests, g_em_sent);
         } else {
             g_em_failed++;
@@ -281,6 +283,37 @@ upf_u_dl_path_sync(UpfDlPathSync *sync, struct onvm_nf *nf) {
     UpfDlPathSet before = session->dl_paths;
     n_removed = UpfDlPathApplySync(&session->dl_paths, sync, removed,
                                    MAX_DL_PATHS);
+
+    /* MN handover buffering: a FAR went to BUFF with SNDEM. Its path stays
+     * in the set (its flows are buffered, not moved); the End Marker tells
+     * the source gNB that no more DL follows on it. */
+    for (uint8_t k = 0; k < sync->buff_em_count; k++) {
+        int found = 0;
+        for (uint8_t i = 0; i < session->dl_paths.count; i++) {
+            const UpfDlPathEntry *e = &session->dl_paths.entries[i];
+            if (e->far_id != sync->buff_em_far_ids[k]) {
+                continue;
+            }
+            found = 1;
+            printf("UPF-U INFO buffering: session=%d far_id=%u slot=%u peer=%s teid=%u: end marker to the source\n",
+                   session->index, e->far_id, e->slot,
+                   ip_str(e->outer_ip.s_addr, ipbuf), e->teid);
+            fflush(stdout);
+            em_schedule(session, e, nf);
+            break;
+        }
+        if (!found) {
+            printf("UPF-U WARN buffering: session=%d far_id=%u has no DL path, no end marker\n",
+                   session->index, sync->buff_em_far_ids[k]);
+            fflush(stdout);
+        }
+    }
+    /* A FAR left BUFF in this message: drain after the new path set is in
+     * place (drained packets are encapsulated for it). */
+    if (sync->drain) {
+        upf_u_buff_request_drain(session->index);
+    }
+
     if (n_removed == 0 && before.count == session->dl_paths.count &&
         memcmp(before.entries, session->dl_paths.entries,
                sizeof(before.entries)) == 0) {

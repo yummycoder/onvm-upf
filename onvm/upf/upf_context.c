@@ -93,7 +93,11 @@ bool UpfFarIsDlAccessCandidate(const UpfFAR *far) {
     if (!far) {
         return false;
     }
-    if (!far->flags.applyAction || !(far->applyAction & UPDK_FAR_APPLY_ACTION_FORW)) {
+    /* A buffering FAR (BUFF, MN handover) keeps its path and hash slot:
+     * its flows are held in the session ring instead of moving to the
+     * other DL paths, and the slot follows the FAR when it forwards again. */
+    if (!far->flags.applyAction ||
+        !(far->applyAction & (UPDK_FAR_APPLY_ACTION_FORW | UPDK_FAR_APPLY_ACTION_BUFF))) {
         return false;
     }
     if (!far->flags.forwardingParameters) {
@@ -239,11 +243,21 @@ bool UpfDlPathSetIsReleasedFar(const UpfDlPathSet *set, uint32_t far_id) {
 
 UpfFAR *UpfSessionSelectDlFarByHash(const UpfSession *session, UpfFAR *base_far,
                                     uint32_t hash, UpfFAR *far_copy) {
+    return UpfSessionSelectDlFarByHashEx(session, base_far, hash, far_copy, NULL);
+}
+
+UpfFAR *UpfSessionSelectDlFarByHashEx(const UpfSession *session, UpfFAR *base_far,
+                                      uint32_t hash, UpfFAR *far_copy,
+                                      bool *on_primary) {
     const UpfDlPathSet *set;
     const UpfDlPathEntry *selected_path;
     uint8_t action;
     bool redirect_drop = false;
+    bool buffering = false;
 
+    if (on_primary) {
+        *on_primary = true;
+    }
     if (!session || !base_far) {
         return base_far;
     }
@@ -269,10 +283,13 @@ UpfFAR *UpfSessionSelectDlFarByHash(const UpfSession *session, UpfFAR *base_far,
         }
         redirect_drop = true;
     } else if (action == UPDK_FAR_APPLY_ACTION_BUFF) {
-        /* Buffering: unchanged legacy behaviour (override only with DC). */
+        /* Buffering (MN handover): flows that hash to the base FAR's own
+         * path are buffered; flows on the other paths (the SN leg) keep
+         * forwarding. */
         if (set->count <= 1) {
             return base_far;
         }
+        buffering = true;
     } else if (action != UPDK_FAR_APPLY_ACTION_FORW) {
         return base_far;
     }
@@ -281,15 +298,21 @@ UpfFAR *UpfSessionSelectDlFarByHash(const UpfSession *session, UpfFAR *base_far,
     if (!selected_path) {
         return base_far;
     }
+    if (on_primary) {
+        *on_primary = selected_path->far_id == base_far->farId;
+    }
+    if (buffering && selected_path->far_id == base_far->farId) {
+        return base_far;
+    }
 
-    if (redirect_drop ||
+    if (redirect_drop || buffering ||
         base_far->forwardingParameters.outerHeaderCreation.teid != selected_path->teid ||
         base_far->forwardingParameters.outerHeaderCreation.ipv4.s_addr != selected_path->outer_ip.s_addr) {
         UTLT_Assert(far_copy, return base_far, "far_copy buffer is required for DL FAR override");
         memcpy(far_copy, base_far, sizeof(*far_copy));
         far_copy->forwardingParameters.outerHeaderCreation.teid = selected_path->teid;
         far_copy->forwardingParameters.outerHeaderCreation.ipv4 = selected_path->outer_ip;
-        if (redirect_drop) {
+        if (redirect_drop || buffering) {
             far_copy->applyAction = UPDK_FAR_APPLY_ACTION_FORW;
         }
         base_far = far_copy;

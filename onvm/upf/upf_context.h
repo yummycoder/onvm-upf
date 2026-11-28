@@ -83,6 +83,11 @@ typedef struct {
     uint32_t        released_far_ids[UPF_DL_SYNC_MAX_IDS];
     uint8_t         removed_count;              /* Remove FAR in this message */
     uint32_t        removed_far_ids[UPF_DL_SYNC_MAX_IDS];
+    /* MN handover buffering (feat/mnho-upf-buffer) */
+    uint8_t         buff_em_count;              /* updated to BUFF with SNDEM=1: */
+    uint32_t        buff_em_far_ids[UPF_DL_SYNC_MAX_IDS]; /* End Marker on the kept path */
+    uint8_t         drain;                      /* a FAR left BUFF: drain the session
+                                                 * ring after this sync is applied */
 } UpfDlPathSync;
 
 /* One path that disappeared in UpfDlPathApplySync. */
@@ -300,6 +305,11 @@ uint16_t UpfBuildEndMarker(uint8_t *buf, size_t cap, uint32_t src_ip_be,
                            uint32_t dst_ip_be, uint32_t teid);
 UpfFAR *UpfSessionSelectDlFarByHash(const UpfSession *session, UpfFAR *base_far,
                                     uint32_t hash, UpfFAR *far_copy);
+/* As above; *on_primary (if given) is set to true when the packet stays on
+ * the base FAR's own path (no other path selected). */
+UpfFAR *UpfSessionSelectDlFarByHashEx(const UpfSession *session, UpfFAR *base_far,
+                                      uint32_t hash, UpfFAR *far_copy,
+                                      bool *on_primary);
 
 UpfPDR *UpfPDRFindByID(UpfSession *session, uint16_t id);
 UpfFAR *UpfFARFindByID(UpfSession *session, uint16_t id);
