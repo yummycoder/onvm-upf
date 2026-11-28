@@ -52,6 +52,9 @@ typedef struct {
     uint32_t        teid;       /* host byte order */
     struct in_addr  outer_ip;   /* network byte order */
     uint8_t         slot;       /* stable hash slot, kept while the path exists */
+    uint8_t         buffering;  /* the path's FAR is BUFF (MN handover): its flows
+                                 * are held in the session ring, whatever DL PDR
+                                 * the packet matched */
 } UpfDlPathEntry;
 
 /* Owned by upf_u: only upf_u writes it, at a burst boundary, when it
@@ -305,11 +308,12 @@ uint16_t UpfBuildEndMarker(uint8_t *buf, size_t cap, uint32_t src_ip_be,
                            uint32_t dst_ip_be, uint32_t teid);
 UpfFAR *UpfSessionSelectDlFarByHash(const UpfSession *session, UpfFAR *base_far,
                                     uint32_t hash, UpfFAR *far_copy);
-/* As above; *on_primary (if given) is set to true when the packet stays on
- * the base FAR's own path (no other path selected). */
+/* As above; *path_far_id (if given) is set to the FAR id of the DL path the
+ * packet takes (base_far's id when no path set applies). A packet on a
+ * buffering path gets a copy with ApplyAction BUFF. */
 UpfFAR *UpfSessionSelectDlFarByHashEx(const UpfSession *session, UpfFAR *base_far,
                                       uint32_t hash, UpfFAR *far_copy,
-                                      bool *on_primary);
+                                      uint32_t *path_far_id);
 
 UpfPDR *UpfPDRFindByID(UpfSession *session, uint16_t id);
 UpfFAR *UpfFARFindByID(UpfSession *session, uint16_t id);

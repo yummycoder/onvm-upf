@@ -32,6 +32,7 @@ typedef struct {
                                   *     seen but the drain event (posted
                                   *     after the DL path sync) not yet */
     uint8_t  drain_req;          /* 1 = drain at the next burst boundary */
+    uint32_t buff_far_id;        /* FAR id of the DL path being buffered */
     uint32_t peak;               /* max ring depth in this BUFF period */
     uint64_t enq_total;          /* packets buffered in this period    */
     uint64_t start_tsc;          /* first packet buffered in this period */

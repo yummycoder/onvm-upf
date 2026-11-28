@@ -149,6 +149,7 @@ Status UpfSessionUpsertDlPathFromFar(UpfSession *session, const UpfFAR *far) {
     entry->far_id = far->farId;
     entry->teid = far->forwardingParameters.outerHeaderCreation.teid;
     entry->outer_ip = far->forwardingParameters.outerHeaderCreation.ipv4;
+    entry->buffering = (far->applyAction & 0x07) == UPDK_FAR_APPLY_ACTION_BUFF;
 
     {
         char ipbuf[INET_ADDRSTRLEN];
@@ -248,15 +249,15 @@ UpfFAR *UpfSessionSelectDlFarByHash(const UpfSession *session, UpfFAR *base_far,
 
 UpfFAR *UpfSessionSelectDlFarByHashEx(const UpfSession *session, UpfFAR *base_far,
                                       uint32_t hash, UpfFAR *far_copy,
-                                      bool *on_primary) {
+                                      uint32_t *path_far_id) {
     const UpfDlPathSet *set;
     const UpfDlPathEntry *selected_path;
     uint8_t action;
     bool redirect_drop = false;
     bool buffering = false;
 
-    if (on_primary) {
-        *on_primary = true;
+    if (path_far_id) {
+        *path_far_id = base_far ? base_far->farId : 0;
     }
     if (!session || !base_far) {
         return base_far;
@@ -283,9 +284,8 @@ UpfFAR *UpfSessionSelectDlFarByHashEx(const UpfSession *session, UpfFAR *base_fa
         }
         redirect_drop = true;
     } else if (action == UPDK_FAR_APPLY_ACTION_BUFF) {
-        /* Buffering (MN handover): flows that hash to the base FAR's own
-         * path are buffered; flows on the other paths (the SN leg) keep
-         * forwarding. */
+        /* The base FAR buffers. With several paths the selected path's own
+         * state decides (below): the SN-leg flows keep forwarding. */
         if (set->count <= 1) {
             return base_far;
         }
@@ -298,11 +298,19 @@ UpfFAR *UpfSessionSelectDlFarByHashEx(const UpfSession *session, UpfFAR *base_fa
     if (!selected_path) {
         return base_far;
     }
-    if (on_primary) {
-        *on_primary = selected_path->far_id == base_far->farId;
+    if (path_far_id) {
+        *path_far_id = selected_path->far_id;
     }
-    if (buffering && selected_path->far_id == base_far->farId) {
-        return base_far;
+    /* MN handover buffering: the DL classifier may match another DL PDR of
+     * the session (e.g. the DC one) for this UE; the path decides. */
+    if (selected_path->buffering) {
+        UTLT_Assert(far_copy, return base_far, "far_copy buffer is required for DL FAR override");
+        memcpy(far_copy, base_far, sizeof(*far_copy));
+        far_copy->farId = selected_path->far_id;
+        far_copy->forwardingParameters.outerHeaderCreation.teid = selected_path->teid;
+        far_copy->forwardingParameters.outerHeaderCreation.ipv4 = selected_path->outer_ip;
+        far_copy->applyAction = UPDK_FAR_APPLY_ACTION_BUFF;
+        return far_copy;
     }
 
     if (redirect_drop || buffering ||
@@ -367,6 +375,9 @@ void UpfDlPathSyncCollect(UpfDlPathSync *sync, const UpfSession *session) {
                 sync->desired[i].outer_ip.s_addr ==
                     far->forwardingParameters.outerHeaderCreation.ipv4.s_addr) {
                 dup = true;
+                if ((far->applyAction & 0x07) == UPDK_FAR_APPLY_ACTION_BUFF) {
+                    sync->desired[i].buffering = 1;   /* shared path: BUFF wins */
+                }
                 break;
             }
         }
@@ -383,6 +394,7 @@ void UpfDlPathSyncCollect(UpfDlPathSync *sync, const UpfSession *session) {
         d->teid = far->forwardingParameters.outerHeaderCreation.teid;
         d->outer_ip = far->forwardingParameters.outerHeaderCreation.ipv4;
         d->slot = 0;
+        d->buffering = (far->applyAction & 0x07) == UPDK_FAR_APPLY_ACTION_BUFF;
     }
 }
 

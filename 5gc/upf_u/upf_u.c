@@ -755,7 +755,7 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
          * below reads the selected FAR's outerHeaderCreation, and
          * attach_l2_or_arp resolves the matching next-hop MAC by ARP. ── */
         UpfFAR dl_far_copy;
-        bool on_primary = true;   /* packet stays on the PDR FAR's own path */
+        uint32_t path_far_id = far->farId;   /* FAR id of the DL path taken */
         if (DcEnabled) {
             UpfSession *dc_session =
                 UpfSessionFindByUeIP(rte_cpu_to_be_32(iph->dst_addr));
@@ -766,7 +766,7 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
                     dc_hash_four_tuple(inner_iph, pkt->data_len);
                 far = UpfSessionSelectDlFarByHashEx(dc_session, far,
                                                     path_hash, &dl_far_copy,
-                                                    &on_primary);
+                                                    &path_far_id);
                 if (far->flags.forwardingParameters &&
                     far->forwardingParameters.flags.outerHeaderCreation) {
                     UTLT_Trace("DC final path: %s teid=%u",
@@ -802,24 +802,25 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
             goto dl_nocp;
         }
 
-        /* MN handover buffering. While the PDR FAR is BUFF, the flows of
-         * its own path are held as inner IP packets (no outer header yet);
+        /* MN handover buffering. While a DL path's FAR is BUFF, the flows
+         * of that path are held as inner IP packets (no outer header yet);
          * flows on other DL paths (the SN leg) keep forwarding. After the
          * FAR leaves BUFF the ring keeps taking this path's packets until
          * it is empty, so each flow stays in order. The drain re-runs the
-         * packets through this handler: they get the then-current FAR. */
-        if (!g_buff_draining && on_primary &&
-            (far_action == UPDK_FAR_APPLY_ACTION_BUFF || sb->is_buffering ||
-             sb->drain_req)) {
+         * packets through this handler: they get the then-current path. */
+        if (!g_buff_draining &&
+            (far_action == UPDK_FAR_APPLY_ACTION_BUFF ||
+             ((sb->is_buffering || sb->drain_req) && path_far_id == sb->buff_far_id))) {
             if (far_action == UPDK_FAR_APPLY_ACTION_BUFF && !sb->is_buffering) {
                 char ts[40];
                 sb->is_buffering = 1;
+                sb->buff_far_id = path_far_id;
                 sb->peak = 0;
                 sb->enq_total = 0;
                 sb->start_tsc = rte_get_tsc_cycles();
                 buff_wall_clock(ts, sizeof(ts));
-                printf("UPF-U INFO buffering started at %s: session=%d far_id=%u\n",
-                       ts, sess_idx, far->farId);
+                printf("UPF-U INFO buffering started at %s: session=%d far_id=%u (pdr far_id=%u)\n",
+                       ts, sess_idx, path_far_id, pdr->far ? pdr->far->farId : 0);
                 fflush(stdout);
             }
             if (rte_mempool_avail_count(pkt->pool) < SESS_BUF_POOL_RESERVE) {
