@@ -27,6 +27,6 @@ uint64_t upf_u_em_sent_total(void);
 
 /* MN handover buffering: drain the session's BUFF ring at the next burst
  * boundary (implemented in upf_u.c, which owns the packet path). */
-void upf_u_buff_request_drain(int sess_index);
+void upf_u_buff_request_drain(int sess_index, uint32_t peer_n3_ip_be);
 
 #endif

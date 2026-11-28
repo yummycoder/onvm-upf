@@ -311,7 +311,16 @@ upf_u_dl_path_sync(UpfDlPathSync *sync, struct onvm_nf *nf) {
     /* A FAR left BUFF in this message: drain after the new path set is in
      * place (drained packets are encapsulated for it). */
     if (sync->drain) {
-        upf_u_buff_request_drain(session->index);
+        uint32_t peer = 0;
+        uint32_t buff_far = g_sess_buf && session->index >= 0 &&
+                            session->index < SESS_BUF_MAX_USERS
+                                ? g_sess_buf[session->index].buff_far_id : 0;
+        for (uint8_t i = 0; i < session->dl_paths.count; i++) {
+            if (session->dl_paths.entries[i].far_id == buff_far) {
+                peer = session->dl_paths.entries[i].outer_ip.s_addr;
+            }
+        }
+        upf_u_buff_request_drain(session->index, peer);
     }
 
     if (n_removed == 0 && before.count == session->dl_paths.count &&

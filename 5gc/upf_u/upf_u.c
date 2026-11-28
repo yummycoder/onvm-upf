@@ -17,6 +17,7 @@
 */
 
 #include <errno.h>
+#include <arpa/inet.h>
 #include <inttypes.h>
 #include <getopt.h>
 #include <stdarg.h>
@@ -564,6 +565,13 @@ static uint64_t g_buff_drain_Bps;         /* drain pacing, 0 = unlimited     */
 static uint64_t g_buff_tokens;            /* bytes, token bucket             */
 static uint64_t g_buff_last_tsc;
 #define BUFF_DRAIN_BURST_BYTES  (256u * 1024u)
+#define BUFF_ARP_MAX_WAIT_MS    200   /* then drain anyway */
+#define BUFF_ARP_RETRY_MS        20
+/* per session, upf_u only: the drain waits until the new path's gNB has an
+ * L2 neighbour (a drain to an unresolved peer would drop the whole burst) */
+static uint32_t g_buff_peer_be[SESS_BUF_MAX_USERS];
+static uint64_t g_buff_arp_start[SESS_BUF_MAX_USERS];
+static uint64_t g_buff_arp_last[SESS_BUF_MAX_USERS];
 
 static void buff_wall_clock(char *ts, size_t cap) {
     struct timespec rt;
@@ -1118,7 +1126,7 @@ msg_handler(void *msg_data, struct onvm_nf_local_ctx *nf_local_ctx) {
         struct onvm_nf *nf = nf_local_ctx->nf;
         int sess_idx = (int)(uintptr_t)e->arg0;
         (void)nf;
-        upf_u_buff_request_drain(sess_idx);
+        upf_u_buff_request_drain(sess_idx, 0);
         rte_free(e);
         return;
     }
@@ -1179,7 +1187,7 @@ upf_u_dl_diag_poll(struct onvm_nf *nf) {
 }
 
 void
-upf_u_buff_request_drain(int sess_idx) {
+upf_u_buff_request_drain(int sess_idx, uint32_t peer_be) {
     char ts[40];
     UpfSessBuf *sb;
 
@@ -1197,6 +1205,9 @@ upf_u_buff_request_drain(int sess_idx) {
                                (double)rte_get_timer_hz() : 0.0,
            g_buff_drain_Bps ? " (paced)" : "");
     fflush(stdout);
+    g_buff_peer_be[sess_idx] = peer_be;
+    g_buff_arp_start[sess_idx] = 0;
+    g_buff_arp_last[sess_idx] = 0;
     if (!sb->drain_req) {
         sb->drain_req = 1;
         g_buff_drain_pending++;
@@ -1249,6 +1260,47 @@ buff_drain_session(int sess_idx, struct onvm_nf_local_ctx *ctx, uint64_t *budget
     return rte_ring_count(sb->ring) == 0;
 }
 
+/* true when the drain may start: the new path's peer is the N3IWF or has
+ * an L2 neighbour; else ARP for it (bounded wait). */
+static bool
+buff_peer_ready(int i, struct onvm_nf *nf) {
+    uint32_t peer = g_buff_peer_be[i], next_hop;
+    uint64_t now, hz;
+    char ip[INET_ADDRSTRLEN];
+
+    if (peer == 0 || upf_u_n3iwf_peer_matches(g_n3iwf_enabled, g_n3iwf_n3_ip_be, peer))
+        return true;
+    next_hop = g_nat_enabled ? g_an_peer_n3_ip_be : peer;
+    if (upf_arp_neigh_reachable(g_n3_port, next_hop)) {
+        if (g_buff_arp_start[i]) {
+            struct in_addr a = { .s_addr = next_hop };
+            printf("UPF-U INFO buffering: session=%d drain waited %.1f ms for ARP of %s\n", i,
+                   (double)(rte_get_tsc_cycles() - g_buff_arp_start[i]) * 1000.0 /
+                       (double)rte_get_timer_hz(),
+                   inet_ntop(AF_INET, &a, ip, sizeof(ip)) ? ip : "?");
+            fflush(stdout);
+            g_buff_arp_start[i] = 0;
+        }
+        return true;
+    }
+    now = rte_get_tsc_cycles();
+    hz = rte_get_timer_hz();
+    if (g_buff_arp_start[i] == 0)
+        g_buff_arp_start[i] = now;
+    if ((now - g_buff_arp_start[i]) * 1000 >= hz * BUFF_ARP_MAX_WAIT_MS) {
+        printf("UPF-U WARN buffering: session=%d no ARP reply within %d ms, draining anyway\n",
+               i, BUFF_ARP_MAX_WAIT_MS);
+        fflush(stdout);
+        g_buff_peer_be[i] = 0;
+        return true;
+    }
+    if (g_buff_arp_last[i] == 0 || (now - g_buff_arp_last[i]) * 1000 >= hz * BUFF_ARP_RETRY_MS) {
+        (void)upf_arp_resolve(g_n3_port, g_n3_ip_be, next_hop, nf);
+        g_buff_arp_last[i] = now;
+    }
+    return false;
+}
+
 /* At a burst boundary: drain the rings of sessions whose FAR left BUFF. */
 static void
 buff_drain_poll(struct onvm_nf_local_ctx *ctx) {
@@ -1269,6 +1321,8 @@ buff_drain_poll(struct onvm_nf_local_ctx *ctx) {
         char ts[40];
 
         if (!sb->drain_req)
+            continue;
+        if (sb->ring_created && sb->ring && !buff_peer_ready(i, ctx->nf))
             continue;
         if (!sb->ring_created || !sb->ring ||
             buff_drain_session(i, ctx, &budget)) {
