@@ -40,6 +40,49 @@ static struct neigh_entry neigh_tbl[NEIGH_MAX];
 /* ARP Reply mbuf pool */
 static struct rte_mempool *g_pktmbuf_pool = NULL;
 
+static void
+neigh_drop_held(struct neigh_entry *e) {
+    for (uint16_t i = 0; i < e->n_held; i++)
+        rte_pktmbuf_free(e->held[i]);
+    e->n_held = 0;
+}
+
+/* The neighbour is resolved: send the packets that waited for its MAC, in arrival order. */
+static void
+neigh_flush_held(struct neigh_entry *e, struct onvm_nf *nf) {
+    struct rte_ether_addr local_mac;
+    uint16_t n = e->n_held;
+
+    if (n == 0)
+        return;
+    e->n_held = 0;
+    if (nf == NULL || rte_eth_macaddr_get(e->port_id, &local_mac) < 0) {
+        for (uint16_t i = 0; i < n; i++)
+            rte_pktmbuf_free(e->held[i]);
+        return;
+    }
+    for (uint16_t i = 0; i < n; i++) {
+        struct rte_mbuf *pkt = e->held[i];
+        struct rte_ether_hdr *eth_hdr = (struct rte_ether_hdr *)
+            rte_pktmbuf_prepend(pkt, sizeof(struct rte_ether_hdr));
+        if (eth_hdr == NULL) {
+            rte_pktmbuf_free(pkt);
+            continue;
+        }
+        rte_ether_addr_copy(&local_mac, &eth_hdr->src_addr);
+        rte_ether_addr_copy(&e->mac, &eth_hdr->dst_addr);
+        eth_hdr->ether_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
+        struct onvm_pkt_meta *pmeta = onvm_get_pkt_meta(pkt, nf->dynfield_offset);
+        pmeta->destination = e->port_id;
+        pmeta->action = ONVM_NF_ACTION_OUT;
+        if (onvm_nflib_return_pkt(nf, pkt) < 0)
+            rte_pktmbuf_free(pkt);
+    }
+    /* rare (first packet to a new next hop), logged at warning level so that it shows with log_level warning */
+    UTLT_Warning("ARP resolved %s on port %u: %u held packet(s) sent",
+              convertToIpAddressString(e->ip_be), e->port_id, n);
+}
+
 /* Check if the given IP is one of our local IPs on the specified port */
 static int
 is_local_ip_on_port(uint16_t port, uint32_t ip_be) {
@@ -94,7 +137,8 @@ neigh_lookup(uint16_t port, uint32_t ip_be) {
 
 /* Update neighbor entry */
 static void
-neigh_update(uint16_t port, uint32_t ip_be, const struct rte_ether_addr *mac) {
+neigh_update(uint16_t port, uint32_t ip_be, const struct rte_ether_addr *mac,
+             struct onvm_nf *nf) {
     if (mac == NULL)
         return;
 
@@ -114,6 +158,7 @@ neigh_update(uint16_t port, uint32_t ip_be, const struct rte_ether_addr *mac) {
             rte_ether_addr_copy(mac, &e->mac);
             e->last_update_tsc = rte_get_tsc_cycles();
             e->state = NEIGH_REACHABLE;
+            neigh_flush_held(e, nf);
             return;
         }
 
@@ -121,6 +166,7 @@ neigh_update(uint16_t port, uint32_t ip_be, const struct rte_ether_addr *mac) {
     } while (idx != start);
 
     if (free_slot) {
+        memset(free_slot, 0, sizeof(*free_slot));
         free_slot->in_use = 1;
         free_slot->port_id = port;
         free_slot->ip_be = ip_be;
@@ -132,6 +178,8 @@ neigh_update(uint16_t port, uint32_t ip_be, const struct rte_ether_addr *mac) {
 
     /* Table full: simple replacement policy */
     idx = start;
+    neigh_drop_held(&neigh_tbl[idx]);
+    memset(&neigh_tbl[idx], 0, sizeof(neigh_tbl[idx]));
     neigh_tbl[idx].in_use = 1;
     neigh_tbl[idx].port_id = port;
     neigh_tbl[idx].ip_be = ip_be;
@@ -208,6 +256,8 @@ send_arp_request(uint16_t port,
         uint32_t idx = start;
         do {
             if (!neigh_tbl[idx].in_use) {
+                memset(&neigh_tbl[idx], 0, sizeof(neigh_tbl[idx]));
+                neigh_tbl[idx].probe_tsc = rte_get_tsc_cycles();
                 neigh_tbl[idx].in_use = 1;
                 neigh_tbl[idx].port_id = port;
                 neigh_tbl[idx].ip_be = tip_be;
@@ -218,9 +268,9 @@ send_arp_request(uint16_t port,
             }
             idx = (idx + 1) % NEIGH_MAX;
         } while (idx != start);
-    } else if (e->state == NEIGH_STALE) {
-        e->state = NEIGH_INCOMPLETE;
-        e->last_update_tsc = rte_get_tsc_cycles();
+    } else {
+        /* a STALE entry keeps its MAC and stays usable until the reply refreshes it */
+        e->probe_tsc = rte_get_tsc_cycles();
     }
 
     pmeta = onvm_get_pkt_meta(out_pkt, nf->dynfield_offset);
@@ -299,7 +349,7 @@ handle_arp_packet(struct rte_mbuf *pkt,
     target_ip_be = arp_hdr->arp_data.arp_tip;
 
     /* Learn sender on both request and reply */
-    neigh_update(port, sender_ip_be, &arp_hdr->arp_data.arp_sha);
+    neigh_update(port, sender_ip_be, &arp_hdr->arp_data.arp_sha, ctx->nf);
 
     switch (op) {
     case RTE_ARP_OP_REQUEST: {
@@ -410,9 +460,31 @@ attach_l2_or_arp(struct rte_mbuf *pkt,
     struct neigh_entry *ne;
     struct rte_ether_addr local_mac;
 
+    const uint64_t now = rte_get_tsc_cycles();
+    const uint64_t hz = rte_get_tsc_hz();
+
     ne = neigh_lookup(out_port, next_hop_ip_be);
-    if (ne == NULL || ne->state != NEIGH_REACHABLE) {
-        (void)send_arp_request(out_port, local_ip_be, next_hop_ip_be, nf);
+    if (ne != NULL && ne->state == NEIGH_STALE) {
+        /* known MAC, older than NEIGH_TIMEOUT_SEC: keep sending, re-verify (at most 1 request/s).
+         * Before, a stale entry dropped the packet like an unknown one. */
+        if (now - ne->probe_tsc > hz)
+            (void)send_arp_request(out_port, local_ip_be, next_hop_ip_be, nf);
+    } else if (ne == NULL || ne->state != NEIGH_REACHABLE) {
+        /* unresolved: ARP request (at most every 100 ms) and hold the packet until the reply instead of
+         * dropping it. The caller drops its reference; the held reference is sent by neigh_flush_held(). */
+        if (ne == NULL || now - ne->probe_tsc > hz / 10)
+            (void)send_arp_request(out_port, local_ip_be, next_hop_ip_be, nf);
+        ne = neigh_lookup(out_port, next_hop_ip_be);
+        if (ne != NULL && ne->state == NEIGH_INCOMPLETE) {
+            if (ne->n_held && now - ne->hold_tsc > (uint64_t)NEIGH_HOLD_TIMEOUT_SEC * hz)
+                neigh_drop_held(ne);
+            if (ne->n_held < NEIGH_HOLD_MAX) {
+                if (ne->n_held == 0)
+                    ne->hold_tsc = now;
+                rte_mbuf_refcnt_update(pkt, 1);
+                ne->held[ne->n_held++] = pkt;
+            }
+        }
         return -1;
     }
 

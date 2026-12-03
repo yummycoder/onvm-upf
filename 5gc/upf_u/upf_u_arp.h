@@ -27,6 +27,8 @@
 #include "onvm_nflib.h"
 
 #define NEIGH_MAX 64
+#define NEIGH_HOLD_MAX 32       /* held packets per unresolved neighbour */
+#define NEIGH_HOLD_TIMEOUT_SEC 3 /* held packets are dropped when ARP does not resolve in time */
 
 enum neigh_state {
     NEIGH_EMPTY = 0,
@@ -42,6 +44,12 @@ struct neigh_entry {
     uint64_t last_update_tsc;
     uint8_t state;
     uint8_t in_use;
+    /* Packets waiting for the ARP reply (instead of being dropped): the first DL packets towards a gNB
+     * whose MAC is not known yet, e.g. the target gNB right after an Xn handover Path Switch. */
+    uint64_t probe_tsc;             /* last ARP request for this neighbour */
+    uint64_t hold_tsc;              /* when the oldest held packet arrived */
+    uint16_t n_held;
+    struct rte_mbuf *held[NEIGH_HOLD_MAX];
 };
 
 int
