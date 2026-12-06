@@ -8,6 +8,7 @@ sources = files(
     'upf_u_nat.c',
     'upf_u_helper.c',
     'upf_u_n3iwf.c',
+    'chronos_gate.c',
     'upf_u_endmarker.c'
 )
 

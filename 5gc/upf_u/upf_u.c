@@ -60,6 +60,7 @@
 #include "upf_u_icmp.h"
 #include "upf_u_nat.h"
 #include "upf_u_n3iwf.h"
+#include "chronos_gate.h"
 #include "upf_u_shaper.h"
 #include "upf_u_trtcm.h"
 #include "upf_u_endmarker.h"
@@ -81,11 +82,12 @@ enum {
     DL_DROP_ARP_MISS,
     DL_DROP_BUFF_FULL,
     DL_DROP_NO_UE,
+    DL_DROP_CHRONOS_GATE,
     DL_DROP_MAX
 };
 static const char *const g_dl_drop_name[DL_DROP_MAX] = {
     "far_drop", "no_sess_ring", "no_outer_hdr", "n3iwf_eth", "arp_miss",
-    "buff_full", "no_ue"
+    "buff_full", "no_ue", "chronos_gate"
 };
 static uint64_t g_dl_drop[DL_DROP_MAX];
 static uint64_t g_dl_drop_printed[DL_DROP_MAX];
@@ -786,6 +788,18 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
             }
         }
 
+        /* chronos-sn-default-v2: inner-IP admission gate on the SN (N3IWF) path, after the path selection
+         * and before the buffer, GTP-U encapsulation and the ring to n3iwf-up (chronos_gate.c). */
+        if (DcEnabled && far->flags.forwardingParameters &&
+            far->forwardingParameters.flags.outerHeaderCreation &&
+            upf_u_n3iwf_peer_matches(g_n3iwf_enabled, g_n3iwf_n3_ip_be,
+                                     far->forwardingParameters.outerHeaderCreation.ipv4.s_addr) &&
+            !chronos_gate_dl(rte_pktmbuf_mtod(pkt, const uint8_t *), pkt->data_len)) {
+            dl_drop_count(DL_DROP_CHRONOS_GATE);
+            meta->action = ONVM_NF_ACTION_DROP;
+            goto dl_nocp;
+        }
+
         /* ── DL: split BUFF vs FORW ─────────────────────────── */
         uint8_t far_action = far->applyAction & FAR_ACTION_MASK;
         struct onvm_nf *nf = nf_local_ctx->nf;
@@ -1459,6 +1473,7 @@ main(int argc, char *argv[]) {
         rte_exit(EXIT_FAILURE, "Failed to init UPF-U shaper entry pool.\n");
     }
 
+    chronos_gate_init();
     onvm_nflib_run(nf_local_ctx);
 
     upf_u_shaper_cleanup();
