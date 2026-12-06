@@ -789,8 +789,9 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
         }
 
         /* chronos-sn-default-v2: inner-IP admission gate on the SN (N3IWF) path, after the path selection
-         * and before the buffer, GTP-U encapsulation and the ring to n3iwf-up (chronos_gate.c). */
-        if (DcEnabled && far->flags.forwardingParameters &&
+         * and before the buffer, GTP-U encapsulation and the ring to n3iwf-up (chronos_gate.c). Packets
+         * re-run by the handover-buffer drain were decided before they were buffered: not gated twice. */
+        if (DcEnabled && !g_buff_draining && far->flags.forwardingParameters &&
             far->forwardingParameters.flags.outerHeaderCreation &&
             upf_u_n3iwf_peer_matches(g_n3iwf_enabled, g_n3iwf_n3_ip_be,
                                      far->forwardingParameters.outerHeaderCreation.ipv4.s_addr) &&

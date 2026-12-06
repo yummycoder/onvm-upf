@@ -48,6 +48,7 @@ struct cg_cfg {
 };
 
 static struct cg_cfg *volatile g_cg;     /* armed config, NULL when disarmed */
+static struct cg_cfg *g_retired;         /* last disarmed config, freed at the next swap */
 
 static uint64_t rt_ns(void)
 {
@@ -126,7 +127,8 @@ static struct cg_cfg *cg_load(const char *cfgp, const char *tabp, const char *ou
     fclose(f);
     int fd = open(tabp, O_RDONLY);
     struct stat sb;
-    if (fd < 0 || fstat(fd, &sb) < 0 || !c->epoch_rt_ns || !c->nstates) {
+    /* the campaign's trace: 16 states over a 15 s window */
+    if (fd < 0 || fstat(fd, &sb) < 0 || !c->epoch_rt_ns || c->nstates != 16 || c->window_ns != 15000000000ull) {
         if (fd >= 0) close(fd);
         free(c);
         return NULL;
@@ -172,6 +174,9 @@ static void *cg_ctl_thread(void *arg)
 {
     const char *ctl = arg;
     struct timespec last = {0, 0};
+    struct stat sb0;
+    if (stat(ctl, &sb0) == 0)
+        last = sb0.st_mtim;   /* a control file left from before this process start is not re-applied */
     for (;;) {
         struct stat sb;
         if (stat(ctl, &sb) == 0 &&
@@ -206,11 +211,14 @@ static void *cg_ctl_thread(void *arg)
                        " dropped, %" PRIu64 " warm-up) -> %s.json\n", old->n_next, old->admitted,
                        old->dropped, old->warmup, old->out);
                 fflush(stdout);
-                /* the packet thread spends < 1 us per decision; after the 100 ms grace above nobody holds
-                 * the old config any more */
-                munmap(old->ev, (size_t)CG_MAX_EVENTS * sizeof(struct cg_ev));
-                munmap((void *)old->table, old->table_bytes);
-                free(old);
+                /* deferred free: the config retired by the previous swap is released now (one whole run
+                 * later), so a packet thread preempted inside chronos_gate_dl never touches freed memory */
+                if (g_retired) {
+                    munmap(g_retired->ev, (size_t)CG_MAX_EVENTS * sizeof(struct cg_ev));
+                    munmap((void *)g_retired->table, g_retired->table_bytes);
+                    free(g_retired);
+                }
+                g_retired = old;
             }
         }
         usleep(10000);
