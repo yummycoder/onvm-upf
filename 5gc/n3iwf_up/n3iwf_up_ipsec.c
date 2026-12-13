@@ -442,6 +442,7 @@ static struct cg_esp *g_cg_esp; static int g_cg_esp_off = -1; static uint64_t g_
 static void cg_esp_record(struct rte_mbuf *packet, uint32_t spi)
 {
     (void)g_cg_esp_off; (void)g_cg_esp_retry;   /* D063b: the tag arrives in hash.usr, no dynfield lookup */
+    uint64_t n1 = packet->hash.usr; packet->hash.usr = 0;   /* D063b tag; D063c: cleared before the packet leaves */
     if (g_cg_esp == NULL) {   /* never truncated or unlinked while running (SIGBUS); the checker filters entries by rt_ns */
         int fd = open("/dev/shm/chronos_esp_map.bin", O_RDWR | O_CREAT, 0644);
         if (fd >= 0 && ftruncate(fd, (off_t)CG_ESP_MAX * sizeof(struct cg_esp)) == 0) {
@@ -449,7 +450,7 @@ static void cg_esp_record(struct rte_mbuf *packet, uint32_t spi)
             if (m != MAP_FAILED) g_cg_esp = m; }
         if (fd >= 0) close(fd); }
     if (g_cg_esp == NULL) return;
-    uint64_t n1 = packet->hash.usr;   /* D063b */
+    /* D063c: n1 read (and the tag cleared) at the top of cg_esp_record */
     if (n1 == 0 || n1 > CG_ESP_MAX) return;
     const uint8_t *d = rte_pktmbuf_mtod(packet, const uint8_t *);
     const struct rte_ipv4_hdr *ip = (const struct rte_ipv4_hdr *)(d + sizeof(struct rte_ether_hdr));
