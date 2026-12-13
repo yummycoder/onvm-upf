@@ -460,7 +460,7 @@ static void cg_esp_record(struct rte_mbuf *packet, uint32_t spi)
     struct cg_esp *e = &g_cg_esp[n1 - 1];
     e->spi = rte_be_to_cpu_32(esp[0]); e->seq = rte_be_to_cpu_32(esp[1]); e->len = rte_pktmbuf_pkt_len(packet); e->pad = spi;
     e->rt_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; __atomic_store_n(&e->n1, n1, __ATOMIC_RELEASE);
-    *RTE_MBUF_DYNFIELD(packet, g_cg_esp_off, uint64_t *) = 0;   /* consumed: a reused mbuf never carries it on */
+    /* D063d: no dynfield write (offset -1 in ONVM secondaries); the hash.usr tag is cleared at the top */
 }
 
 static int
