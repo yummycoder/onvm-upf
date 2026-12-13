@@ -57,8 +57,11 @@ static uint64_t rt_ns(void)
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
+__thread uint64_t chronos_gate_last_ev;
+int chronos_gate_ev_dynoff = -1;
 int chronos_gate_dl(const uint8_t *ip, uint32_t len)
 {
+    chronos_gate_last_ev = 0;
     struct cg_cfg *c = __atomic_load_n(&g_cg, __ATOMIC_ACQUIRE);
     if (!c)
         return 1;
@@ -99,6 +102,7 @@ int chronos_gate_dl(const uint8_t *ip, uint32_t len)
         admit = c->table[n] < thr;
     }
     if (admit) c->admitted++; else c->dropped++;
+    chronos_gate_last_ev = n + 1;
     if (c->ev && n < CG_MAX_EVENTS) {
         struct cg_ev *e = &c->ev[n];
         e->n = n; e->t_ns = t; e->state = si; e->admit = (uint32_t)admit; e->len = len; e->pad = 1;
@@ -226,8 +230,11 @@ static void *cg_ctl_thread(void *arg)
     return NULL;
 }
 
+#include <rte_mbuf_dyn.h>
 void chronos_gate_init(void)
 {
+    { static const struct rte_mbuf_dynfield d = { .name = "chronos_gate_ev", .size = sizeof(uint64_t), .align = __alignof__(uint64_t) };
+      chronos_gate_ev_dynoff = rte_mbuf_dynfield_register(&d); }
     static pthread_t th;
     const char *ctl = getenv("CHRONOS_GATE_CTL");
     if (!ctl) ctl = "/dev/shm/chronos_dl_gate.ctl";

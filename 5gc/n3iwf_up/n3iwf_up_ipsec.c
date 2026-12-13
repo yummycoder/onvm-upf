@@ -430,6 +430,40 @@ ipv4_esp_spi(const struct rte_mbuf *packet, uint32_t *spi)
     return 0;
 }
 
+#include <rte_mbuf_dyn.h>
+#include <rte_cycles.h>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <time.h>
+/* D063: gate event -> ESP association, indexed by gate event number */
+struct cg_esp { uint64_t n1; uint32_t spi, seq; uint32_t len, pad; uint64_t rt_ns; };
+#define CG_ESP_MAX (8u << 20)   /* = CG_MAX_EVENTS of the gate; sparse on tmpfs */
+static struct cg_esp *g_cg_esp; static int g_cg_esp_off = -1; static uint64_t g_cg_esp_retry;
+static void cg_esp_record(struct rte_mbuf *packet, uint32_t spi)
+{
+    if (g_cg_esp_off < 0) { uint64_t now = rte_get_timer_cycles();   /* retried once a second until upf_u registered it */
+        if (now - g_cg_esp_retry < rte_get_timer_hz()) return; g_cg_esp_retry = now;
+        g_cg_esp_off = rte_mbuf_dynfield_lookup("chronos_gate_ev", NULL); if (g_cg_esp_off < 0) return; }
+    if (g_cg_esp == NULL) {   /* never truncated or unlinked while running (SIGBUS); the checker filters entries by rt_ns */
+        int fd = open("/dev/shm/chronos_esp_map.bin", O_RDWR | O_CREAT, 0644);
+        if (fd >= 0 && ftruncate(fd, (off_t)CG_ESP_MAX * sizeof(struct cg_esp)) == 0) {
+            void *m = mmap(NULL, (size_t)CG_ESP_MAX * sizeof(struct cg_esp), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (m != MAP_FAILED) g_cg_esp = m; }
+        if (fd >= 0) close(fd); }
+    if (g_cg_esp == NULL) return;
+    uint64_t n1 = *RTE_MBUF_DYNFIELD(packet, g_cg_esp_off, uint64_t *);
+    if (n1 == 0 || n1 > CG_ESP_MAX) return;
+    const uint8_t *d = rte_pktmbuf_mtod(packet, const uint8_t *);
+    const struct rte_ipv4_hdr *ip = (const struct rte_ipv4_hdr *)(d + sizeof(struct rte_ether_hdr));
+    uint32_t ihl = (ip->version_ihl & 0x0fU) * 4U; if ((ip->version_ihl >> 4) != 4 || ip->next_proto_id != IPPROTO_ESP) return;
+    const uint32_t *esp = (const uint32_t *)((const uint8_t *)ip + ihl);
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    struct cg_esp *e = &g_cg_esp[n1 - 1];
+    e->spi = rte_be_to_cpu_32(esp[0]); e->seq = rte_be_to_cpu_32(esp[1]); e->len = rte_pktmbuf_pkt_len(packet); e->pad = spi;
+    e->rt_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; __atomic_store_n(&e->n1, n1, __ATOMIC_RELEASE);
+    *RTE_MBUF_DYNFIELD(packet, g_cg_esp_off, uint64_t *) = 0;   /* consumed: a reused mbuf never carries it on */
+}
+
 static int
 cpu_crypto(struct rte_ipsec_session *session, struct rte_mbuf *packet,
            uint32_t spi, const char *direction,
@@ -528,6 +562,7 @@ cpu_crypto(struct rte_ipsec_session *session, struct rte_mbuf *packet,
     if (profile != NULL) {
         profile->crypto_post_cycles += rte_rdtsc() - post_start;
     }
+    if (direction[0] == 'o') cg_esp_record(packet, spi);   /* D063: outbound only */
     return 0;
 }
 
