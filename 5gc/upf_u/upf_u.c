@@ -793,7 +793,7 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
          * re-run by the handover-buffer drain were decided before they were buffered: not gated twice. */
         /* D063: a drained packet keeps the tag of its first (gated) pass; every other packet starts untagged */
         chronos_gate_last_ev = 0;
-        if (chronos_gate_ev_dynoff >= 0 && !g_buff_draining) *RTE_MBUF_DYNFIELD(pkt, chronos_gate_ev_dynoff, uint64_t *) = 0;
+        if (!g_buff_draining) pkt->hash.usr = 0;   /* D063b: tag carrier = hash.usr (dynfields need the primary) */
         if (DcEnabled && !g_buff_draining && far->flags.forwardingParameters &&
             far->forwardingParameters.flags.outerHeaderCreation &&
             upf_u_n3iwf_peer_matches(g_n3iwf_enabled, g_n3iwf_n3_ip_be,
@@ -803,7 +803,7 @@ packet_handler(struct rte_mbuf *pkt, struct onvm_pkt_meta *meta, struct onvm_nf_
             meta->action = ONVM_NF_ACTION_DROP;
             goto dl_nocp;
         }
-        if (chronos_gate_ev_dynoff >= 0 && chronos_gate_last_ev) { *RTE_MBUF_DYNFIELD(pkt, chronos_gate_ev_dynoff, uint64_t *) = chronos_gate_last_ev; chronos_gate_last_ev = 0; }   /* D063 */
+        if (chronos_gate_last_ev) { pkt->hash.usr = (uint32_t)chronos_gate_last_ev; chronos_gate_last_ev = 0; }   /* D063b */
 
         /* ── DL: split BUFF vs FORW ─────────────────────────── */
         uint8_t far_action = far->applyAction & FAR_ACTION_MASK;

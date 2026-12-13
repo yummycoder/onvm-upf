@@ -441,9 +441,7 @@ struct cg_esp { uint64_t n1; uint32_t spi, seq; uint32_t len, pad; uint64_t rt_n
 static struct cg_esp *g_cg_esp; static int g_cg_esp_off = -1; static uint64_t g_cg_esp_retry;
 static void cg_esp_record(struct rte_mbuf *packet, uint32_t spi)
 {
-    if (g_cg_esp_off < 0) { uint64_t now = rte_get_timer_cycles();   /* retried once a second until upf_u registered it */
-        if (now - g_cg_esp_retry < rte_get_timer_hz()) return; g_cg_esp_retry = now;
-        g_cg_esp_off = rte_mbuf_dynfield_lookup("chronos_gate_ev", NULL); if (g_cg_esp_off < 0) return; }
+    (void)g_cg_esp_off; (void)g_cg_esp_retry;   /* D063b: the tag arrives in hash.usr, no dynfield lookup */
     if (g_cg_esp == NULL) {   /* never truncated or unlinked while running (SIGBUS); the checker filters entries by rt_ns */
         int fd = open("/dev/shm/chronos_esp_map.bin", O_RDWR | O_CREAT, 0644);
         if (fd >= 0 && ftruncate(fd, (off_t)CG_ESP_MAX * sizeof(struct cg_esp)) == 0) {
@@ -451,7 +449,7 @@ static void cg_esp_record(struct rte_mbuf *packet, uint32_t spi)
             if (m != MAP_FAILED) g_cg_esp = m; }
         if (fd >= 0) close(fd); }
     if (g_cg_esp == NULL) return;
-    uint64_t n1 = *RTE_MBUF_DYNFIELD(packet, g_cg_esp_off, uint64_t *);
+    uint64_t n1 = packet->hash.usr;   /* D063b */
     if (n1 == 0 || n1 > CG_ESP_MAX) return;
     const uint8_t *d = rte_pktmbuf_mtod(packet, const uint8_t *);
     const struct rte_ipv4_hdr *ip = (const struct rte_ipv4_hdr *)(d + sizeof(struct rte_ether_hdr));
